@@ -359,3 +359,92 @@ export function preferRides(journeys: Journey[], alternatives: Journey[], earlie
     return { ...best, less_walking: { saved_min: totalWalk(j) - totalWalk(best), later_min: mins(j.arrive_at, best.arrive_at)! } };
   });
 }
+
+// ---------- Strike-proof trips ----------
+// The planner doesn't know about strikes, and it can't leave out one operator. When the trips it found
+// use an operator on strike, Sebway plans around it: without trains on an SNCB strike day; with trains
+// only (and a longer walk) when STIB, De Lijn or TEC strike, taking a vehicle of an operator that is
+// not on strike for the last stretch when there is one.
+
+/** Longest walk to or from a station on a strike-proof trip (minutes). */
+export const STRIKE_WALK_MIN = 30;
+/** Last-stretch replans per search (light use of Transitous). */
+const MAX_TAIL_REPLANS = 2;
+
+export interface StrikePlanners {
+  /** Without trains (SNCB strike). */
+  noRail: () => Promise<Journey[]>;
+  /** Trains only, walking up to STRIKE_WALK_MIN at both ends (strike at a local operator). */
+  railOnly: () => Promise<Journey[]>;
+  /** Everything, more options: some may happen to avoid the strike. */
+  wide: () => Promise<Journey[]>;
+  /** From a station to the destination, leaving at an ISO time. */
+  tail: (from: { lat: number; lon: number; name: string }, at: string) => Promise<Journey[]>;
+}
+
+/** The trip with its final walk replaced by `seg` (a trip from its last stop to the destination). */
+export function spliceEnd(j: Journey, seg: Journey): Journey {
+  const walks = j.walk_paths_enc ?? [];
+  const kept = walks.slice(0, Math.max(0, walks.length - (j.walk_end_min ? 1 : 0)));
+  const tail = seg.legs.map((l, i) => ({
+    ...l,
+    walks_before: kept.length + (l.walks_before ?? 0),
+    ...(i === 0 ? { transfer_before: { at: l.from, walk_min: seg.walk_start_min ?? 0, scheduled_min: 0, expected_min: null } } : {}),
+  }));
+  const legs = [...j.legs, ...tail];
+  const out = recomputeTimes({ ...j, legs, transfers: legs.length - 1, walk_end_min: seg.walk_end_min ?? 0, walk_paths_enc: [...kept, ...(seg.walk_paths_enc ?? [])] });
+  return { ...out, duration_min: mins(out.leave_by, out.arrive_at) ?? out.duration_min };
+}
+
+/**
+ * Trips that use no vehicle of the `struck` operators, earliest arrival first, each marked
+ * `strike_proof`. `needed` is the minimum change time between two modes (alerts.neededMinutes).
+ */
+export async function strikeProofTrips(
+  struck: Set<string>,
+  plan: StrikePlanners,
+  needed: (from: Leg["mode"], to: Leg["mode"]) => number,
+  earliest?: number,
+): Promise<Journey[]> {
+  const clear = (j: Journey) => j.legs.length > 0 && !j.cancelled && !j.legs.some((l) => struck.has(l.operator));
+  const found: Journey[] = [];
+
+  if (struck.has("sncb")) {
+    found.push(...(await plan.noRail().catch(() => [])).filter(clear));
+  } else {
+    const rail = (await plan.railOnly().catch(() => [])).filter(clear).slice(0, 3);
+    const tails = new Map<string, Promise<Journey[]>>();
+    for (const j of rail) {
+      const last = j.legs[j.legs.length - 1];
+      const arr = shown(last.arrival);
+      if ((j.walk_end_min ?? 0) < LONG_WALK_MIN || !arr || !j.arrive_at) {
+        found.push(j);
+        continue;
+      }
+      // A long walk from the last station: take a bus or tram of an operator that isn't on strike.
+      const key = `${last.to.name}|${arr}`;
+      if (!tails.has(key) && tails.size < MAX_TAIL_REPLANS) tails.set(key, plan.tail({ lat: last.to.lat, lon: last.to.lon, name: last.to.name }, arr).catch(() => []));
+      let best: Journey | null = null;
+      for (const seg of (await tails.get(key)) ?? []) {
+        if (!clear(seg) || !seg.arrive_at || seg.legs.some((l) => l.mode === "train")) continue;
+        const wait = mins(arr, shown(seg.legs[0].departure));
+        if (wait === null || wait < Math.max(needed(last.mode, seg.legs[0].mode), (seg.walk_start_min ?? 0) + 1)) continue;
+        if (!best || Date.parse(seg.arrive_at) < Date.parse(best.arrive_at!)) best = seg;
+      }
+      // Same rule as everywhere: ride, unless walking gets there 10+ minutes earlier.
+      found.push(best && Date.parse(best.arrive_at!) < Date.parse(j.arrive_at) + WALK_WINS_MIN * 60_000 ? spliceEnd(j, best) : j);
+    }
+  }
+  if (!found.length) found.push(...(await plan.wide().catch(() => [])).filter(clear));
+
+  const seen = new Set<string>();
+  return found
+    .filter((j) => earliest === undefined || leaveMs(j) >= earliest - 60_000)
+    .filter((j) => {
+      const sig = `${j.leave_by}|${j.arrive_at}|${j.legs.map((l) => `${l.line}@${l.departure.scheduled}`).join(">")}`;
+      return !seen.has(sig) && seen.add(sig);
+    })
+    .sort((a, b) => Date.parse(a.arrive_at ?? "") - Date.parse(b.arrive_at ?? ""))
+    .slice(0, 4)
+    .map((j) => ({ ...j, strike_proof: { avoids: [...struck] } }));
+}

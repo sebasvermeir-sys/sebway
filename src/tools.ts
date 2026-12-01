@@ -10,7 +10,7 @@ const trainId = { type: "string", minLength: 2, description: 'Train id, e.g. "IC
 const boardProps = {
   stop: { type: "string", minLength: 1, description: "Station/stop name, nickname or id" },
   operator: { ...operator, description: 'Force trains ("sncb"), Brussels metro/tram/bus ("stib") or Flemish bus/tram ("delijn")' },
-  to: { type: "string", description: 'De Lijn only: keep buses/trams that later stop here and show arrival time, e.g. stop "Gent Sint-Pietersstation", to "Heuvelpoort"' },
+  to: { type: "string", description: 'De Lijn only: keep buses/trams that later stop here and show arrival time, e.g. stop "Gent Sint-Pietersstation", to "Korenmarkt", or stop "Antwerpen Groenplaats", to "Berchem Station"' },
   time,
   date,
   limit: { type: "integer", minimum: 1, maximum: 30, default: 10 },
@@ -96,8 +96,8 @@ export const TRANSIT_TOOLS: Anthropic.Tool[] = [
     input_schema: {
       type: "object",
       properties: {
-        from: { type: "string", minLength: 1, description: "Start stop or station name, e.g. \"Trône\"" },
-        to: { type: "string", minLength: 1, description: "Destination stop or station name, e.g. \"Gent Heuvelpoort\"" },
+        from: { type: "string", minLength: 1, description: "Start stop or station name, e.g. \"Merode\", \"Leuven\" or \"Antwerpen Groenplaats\"" },
+        to: { type: "string", minLength: 1, description: "Destination stop or station name, e.g. \"Gent Korenmarkt\", \"Namur\" or \"Brussels Airport\"" },
         time: { ...time, description: "Local Brussels time HH:mm to leave (or arrive with arrive_by). Default now" },
         date,
         arrive_by: { type: "boolean", default: false, description: "Treat time as arrival deadline" },

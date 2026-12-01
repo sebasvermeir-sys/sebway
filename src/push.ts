@@ -67,6 +67,16 @@ export function isValidSubscription(sub: unknown): sub is PushSubscriptionData {
   }
 }
 
+/** The phone's key must be a real P-256 public key: one that isn't would make every later send fail. */
+export async function hasUsableKey(sub: PushSubscriptionData): Promise<boolean> {
+  try {
+    await crypto.subtle.importKey("raw", b64u.decode(sub.keys.p256dh) as BufferSource, { name: "ECDH", namedCurve: "P-256" }, false, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** RFC 8291 encryption. `fixed` is only for tests (known keys and salt). */
 export async function encryptPayload(
   payload: Uint8Array,

@@ -23,6 +23,11 @@ export interface SavedRoute {
   auto?: boolean;
   from_place?: string;
   to_place?: string;
+  /**
+   * What this route really uses, noted by the app from the trips it plans: train stations and the
+   * local lines ("stib:M6", "delijn:B9a"). Background alerts are only about these.
+   */
+  watch?: { stations: string[]; lines: string[] };
 }
 
 /** A saved place: an address, a place or a stop, with a label like Home or School. */
@@ -96,6 +101,16 @@ const withStopIds = (fields: Record<string, string | undefined>) => Object.fromE
 const emoji = (v: unknown): string | undefined =>
   typeof v === "string" && v.length > 0 && v.length <= 12 && !/[\p{L}\p{N}<>&"'\s]/u.test(v) ? v : undefined;
 
+/** Stations and lines a route uses: short, well-formed, without duplicates. */
+function watch(v: unknown): { watch?: { stations: string[]; lines: string[] } } {
+  const o = (v ?? {}) as Record<string, unknown>;
+  const list = (x: unknown, max: number, ok: (s: string) => boolean) =>
+    Array.isArray(x) ? [...new Set(x.filter((s): s is string => typeof s === "string").map((s) => s.trim()).filter(ok))].slice(0, max) : [];
+  const stations = list(o.stations, 6, (s) => s.length > 0 && s.length <= LIMITS.text);
+  const lines = list(o.lines, 12, (s) => /^(stib|delijn|tec):[\w-]{1,8}$/.test(s));
+  return stations.length || lines.length ? { watch: { stations, lines } } : {};
+}
+
 const oneOf = <T extends string>(v: unknown, options: readonly T[], fallback: T | undefined): T | undefined =>
   options.includes(v as T) ? (v as T) : fallback;
 
@@ -123,6 +138,7 @@ export function sanitize(input: unknown): Omit<UserData, "updated_at"> {
       ...(mode === "commute" ? { direction: oneOf(r.direction, ["auto", "to_gent", "to_brussels"] as const, "auto") } : {}),
       ...(emoji(r.emoji) ? { emoji: emoji(r.emoji) } : {}),
       ...(r.auto === true ? { auto: true, ...withStopIds({ from_place: stopId(r.from_place), to_place: stopId(r.to_place) }) } : {}),
+      ...watch(r.watch),
     };
   });
 

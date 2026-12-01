@@ -108,6 +108,8 @@ export interface Journey {
   safer_start?: { at: string; original_change_min: number; change_min: number; earlier_min: number };
   /** Door-to-door: a bus replaced a long walk at the start or end. */
   less_walking?: { saved_min: number; later_min: number };
+  /** Planned around a strike: uses no vehicle of these operators (which are on strike at that time). */
+  strike_proof?: { avoids: string[] };
 }
 
 export interface PlanJourneyResult {

@@ -499,7 +499,7 @@ $("#now").addEventListener("click", (e) => {
 
 // ---------- Stop fields: suggestions while typing, auto-select when you leave the field ----------
 // When a field loses focus, Sebway looks the name up, fills in the exact stop and remembers its id.
-// Searches then use the id, so spelling ("Trône", "Trone / Troon") no longer matters.
+// Searches then use the id, so spelling ("Liège", "Liege", "Luik") no longer matters.
 
 const OPERATOR_NAME = { sncb: "SNCB", stib: "STIB", delijn: "De Lijn", tec: "TEC", other: "Other" };
 const normName = (x) => String(x ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
@@ -765,6 +765,10 @@ async function searchTrip({ quiet = false } = {}) {
       : "";
     const liveLine = live ? `<p class="source">● Live · updates every minute · last ${hhmm(data.meta?.fetched_at)}</p>` : "";
     currentJourneys = data.journeys;
+    if (!avoidRail) {
+      const usual = data.journeys.find((j) => !j.strike_proof && !j.strike) ?? data.journeys.find((j) => !j.strike_proof);
+      for (const r of userData.routes.filter((x) => sameRoute(x, mode, form.from, form.to))) learnRoute(r, usual);
+    }
     const disruptionsById = new Map((data.route_disruptions?.items ?? []).map((d) => [d.id, d]));
     const credit = data.meta?.source === "transitous" ? transitousCredit() : "";
     results.innerHTML = saveRouteButton(mode, form.from, form.to) + strikeBanner(data, mode) + summaryBanner(data.journeys) + warnings + data.journeys.map((j, i) => journeyCard(j, disruptionsById, i)).join("") + sourceLine(data.meta) + credit + liveLine;
@@ -806,10 +810,11 @@ function strikeBanner(data, mode) {
   const ops = [...new Set(hit.flatMap((j) => j.strike.operators))];
   const all = hit.length === data.journeys.length;
   const what = esc(all ? `All these trips use ${opNames(ops)}` : `${hit.length} of ${data.journeys.length} trips use ${opNames(ops)} (shown last)`);
+  const proof = data.journeys.some((j) => j.strike_proof) ? ` Trips marked 🛡 avoid ${esc(opNames(ops))} and are shown first.` : "";
   const action = ops.includes("sncb")
     ? `<div class="choices"><button type="button" class="btn small btn-avoid" data-strike-avoid>${mode === "train" ? "Plan Without Trains" : "Avoid Trains"}</button></div>`
     : "";
-  return `<div class="banner strike" role="alert"><strong>${RED_TRIANGLE}${esc(opNames(ops))} strike · ${esc(hit[0].strike.when)}</strong><div>${what} and may not run. Strike notices rarely say which ones will run, so check before you leave.</div>${action}</div>`;
+  return `<div class="banner strike" role="alert"><strong>${RED_TRIANGLE}${esc(opNames(ops))} strike · ${esc(hit[0].strike.when)}</strong><div>${what} and may not run. Strike notices rarely say which ones will run, so check before you leave.${proof}</div>${action}</div>`;
 }
 
 document.addEventListener("click", (e) => {
@@ -899,6 +904,11 @@ function journeyCard(j, disruptionsById = new Map(), mapIndex = null) {
   // Sebway moved the start earlier so the change to the train isn't a sprint.
   const s = j.safer_start;
   const lw = j.less_walking;
+  const sp = j.strike_proof;
+  const longWalks = [j.walk_start_min, j.walk_end_min].filter((m) => m >= 10);
+  const proof = sp
+    ? `<div class="safer-start strike-proof">🛡 Strike-proof: no ${esc(opNames(sp.avoids))} vehicle on this trip${longWalks.length ? ` (with a ${Math.max(...longWalks)} min walk instead)` : ""}.</div>`
+    : "";
   const lessWalk = lw
     ? `<div class="safer-start">🚌 Takes a bus instead of ${lw.saved_min} more minutes of walking${lw.later_min > 0 ? ` (arrives ${lw.later_min} min later)` : ""}.</div>`
     : "";
@@ -919,6 +929,7 @@ function journeyCard(j, disruptionsById = new Map(), mapIndex = null) {
       ${alertHtml(a)}
       ${tripDisruptionsHtml(j, disruptionsById)}
       ${leave}
+      ${proof}
       ${safer}
       ${lessWalk}
       <ol class="legs">${j.legs.map((leg, i) => legHtml(leg, j.legs[i - 1], a?.transfers?.find((t) => t.leg_index === i))).join("")}</ol>
@@ -1284,7 +1295,7 @@ function renderChat() {
         <p class="small" style="margin:0 0 12px">AI assistant (Claude). It can make mistakes; times come from live data.</p>
         <div class="suggestions">
           <button type="button" data-ask="Midi to Gent, now?">Midi to Gent, now?</button>
-          <button type="button" data-ask="When is the next metro at Trône?">Next metro at Trône?</button>
+          <button type="button" data-ask="When is the next metro at De Brouckère?">Next metro at De Brouckère?</button>
           <button type="button" data-ask="Any strikes or big disruptions today?">Strikes today?</button>
         </div>
       </div>`;
@@ -1687,6 +1698,21 @@ const placeByLabel = (label) => userData.places.find((p) => normName(p.label) ==
 const hubPlace = () => placeByLabel("Home") ?? userData.places[0];
 
 /** Routes between your places, made by the app: Home ⇄ each other place (up to 4). Keeps your order. */
+/**
+ * Note which train stations and local lines a saved door-to-door route really uses (from a trip the app
+ * just planned for it), so background alerts are only about those and not about everything nearby.
+ */
+function learnRoute(route, j) {
+  if (!route || route.mode !== "commute" || !j?.legs?.length) return;
+  const stations = j.legs.filter((l) => l.operator === "sncb").flatMap((l) => [l.from.name, l.to.name]);
+  const lines = j.legs.filter((l) => ["stib", "delijn", "tec"].includes(l.operator) && /^[\w-]{1,8}$/.test(l.line ?? "")).map((l) => `${l.operator}:${l.line}`);
+  const old = route.watch ?? { stations: [], lines: [] };
+  const watch = { stations: [...new Set([...stations, ...old.stations])].slice(0, 6), lines: [...new Set([...lines, ...old.lines])].slice(0, 12) };
+  if (JSON.stringify(watch) === JSON.stringify(old)) return;
+  route.watch = watch;
+  saveUserData();
+}
+
 function syncAutoRoutes() {
   const hub = hubPlace();
   const pairs = hub ? userData.places.filter((p) => p.id !== hub.id).slice(0, 4).flatMap((p) => [[hub, p], [p, hub]]) : [];
@@ -1700,7 +1726,7 @@ function syncAutoRoutes() {
   for (const r of userData.routes) {
     if (!r.auto) next.push(r);
     else if (want.has(`${r.from_place}>${r.to_place}`)) {
-      next.push(make(want.get(`${r.from_place}>${r.to_place}`), r.id));
+      next.push({ ...make(want.get(`${r.from_place}>${r.to_place}`), r.id), ...(r.watch ? { watch: r.watch } : {}) });
       want.delete(`${r.from_place}>${r.to_place}`);
     }
   }
@@ -1802,7 +1828,7 @@ function openPlaceSheet(existing) {
   openSheet(
     `<h2 class="sheet-title">${existing ? esc(`${existing.emoji} ${existing.label}`) : "Add a place"}</h2>
      <label class="sheet-label" for="place-q">Address or stop</label>
-     <input class="sheet-input" id="place-q" autocomplete="off" enterkeyhint="search" placeholder="e.g. Rue Neuve 1, Basic-Fit Gent or Trône" value="${esc(existing?.name ?? "")}">
+     <input class="sheet-input" id="place-q" autocomplete="off" enterkeyhint="search" placeholder="e.g. Rue Neuve 1, Basic-Fit Gent or Merode" value="${esc(existing?.name ?? "")}">
      <ul class="sheet-results" role="listbox" aria-label="Suggestions"></ul>
      <label class="sheet-label">Name</label>
      ${labelPicker(existing, "Name, e.g. Grandma")}
@@ -2204,6 +2230,7 @@ async function loadRouteStatus(r, signal, big = false) {
         : await api(`/api/trip?${qs({ from: r.from, to: r.to, from_lat: r.from_lat, from_lon: r.from_lon, to_lat: r.to_lat, to_lon: r.to_lon, disruptions: "0" })}`, { signal });
     const now = Date.now();
     const next = (data.journeys ?? []).find((j) => new Date(shownTime(j.departure)).getTime() > now - 60_000) ?? data.journeys?.[0];
+    learnRoute(r, next);
     if (!el()) return;
     if (!next) {
       el().innerHTML = big ? `<span class="nc-muted">No trips found right now</span>` : "";
@@ -3784,7 +3811,7 @@ if ("serviceWorker" in navigator) {
 // delete the Home Screen icon and set everything up again.
 
 /** Must match CACHE ("sebway-vNN") in public/sw.js; a unit test checks they're the same. */
-const APP_VERSION = 62;
+const APP_VERSION = 63;
 let updateChecked = 0;
 
 async function latestVersion() {

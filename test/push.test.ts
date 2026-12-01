@@ -39,3 +39,13 @@ test("only real push services are accepted", () => {
   assert.equal(isValidSubscription({ endpoint: "http://fcm.googleapis.com/abc", keys }), false);
   assert.equal(isValidSubscription({ endpoint: "https://fcm.googleapis.com/abc", keys: { p256dh: "short", auth: "x" } }), false);
 });
+
+test("a subscription key that is not a real P-256 point is refused", async () => {
+  const { hasUsableKey, b64u } = await import("../src/push.ts");
+  const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
+  const real = b64u.encode(new Uint8Array((await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer));
+  const fake = b64u.encode(Uint8Array.from({ length: 65 }, (_, i) => (i === 0 ? 4 : 7)));
+  const sub = (p256dh: string) => ({ endpoint: "https://fcm.googleapis.com/fcm/send/x", keys: { p256dh, auth: b64u.encode(new Uint8Array(16)) } });
+  assert.equal(await hasUsableKey(sub(real)), true);
+  assert.equal(await hasUsableKey(sub(fake)), false);
+});

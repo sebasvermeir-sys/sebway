@@ -86,7 +86,7 @@ export function brusselsToIso(date: string, hm: string): string {
 export async function planTrip(
   from: Place,
   to: Place,
-  opts: { date?: string; time?: string; arriveBy?: boolean; at?: string; results?: number; light?: boolean; maxWalkMin?: number; noRail?: boolean } = {},
+  opts: { date?: string; time?: string; arriveBy?: boolean; at?: string; results?: number; light?: boolean; maxWalkMin?: number; noRail?: boolean; railOnly?: boolean } = {},
 ): Promise<{ meta: Meta; query: { from: Place; to: Place; time: string | null; arrive_by: boolean }; journeys: Journey[] }> {
   const params = new URLSearchParams({
     fromPlace: `${from.lat.toFixed(6)},${from.lon.toFixed(6)}`,
@@ -106,6 +106,8 @@ export async function planTrip(
   }
   // Strike day: no trains (metro, tram, bus and coach only).
   if (opts.noRail) params.set("transitModes", "SUBWAY,TRAM,BUS,COACH,FERRY");
+  // Strike at a local operator: trains only (v1 calls S-trains METRO; SUBWAY, the real metro, is left out).
+  if (opts.railOnly) params.set("transitModes", "HIGHSPEED_RAIL,LONG_DISTANCE,NIGHT_RAIL,REGIONAL_RAIL,REGIONAL_FAST_RAIL,METRO");
   // Cap the walk to the first stop and from the last stop (seconds).
   if (opts.maxWalkMin) {
     params.set("maxPreTransitTime", String(opts.maxWalkMin * 60));

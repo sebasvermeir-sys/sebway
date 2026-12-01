@@ -2,7 +2,7 @@
 // Plain code, no AI. Only devices that turned on notifications are checked.
 import { callTool } from "./mcp";
 import { sendPush, type PushMessage, type PushSubscriptionData } from "./push";
-import { isNationalStrike, isPushWorthy, isQuietHours, passReminderDue, routeQueries } from "./notify-rules";
+import { brusselsDate, isNationalStrike, isPushWorthy, isQuietHours, MAX_DISRUPTION_PUSHES_PER_DAY, passReminderDue, routeQueries, stibConcerns, textKey } from "./notify-rules";
 import type { Disruption, DisruptionsResult } from "./types";
 import { loadUserData, type SavedRoute } from "./userdata";
 import { brokenConnection, dueStep, LIVE_TAG, liveKey, liveSteps, trainChangeMessage, trainState, type LiveRecord } from "./live-journey";
@@ -53,10 +53,26 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
   const data = await loadUserData(env.DATA, `device:${deviceId}`);
   if (!record || !data) return 0;
 
-  const messages: { key: string; message: PushMessage }[] = [];
+  // `counts`: a disruption push that isn't about a strike (these have a daily maximum).
+  const messages: { key: string; message: PushMessage; counts?: boolean }[] = [];
 
-  // 1. Disruptions on saved routes (one lookup per station per run, shared across devices).
+  // 1. Disruptions on saved routes: only the stations and lines a route really uses, nothing already
+  //    told (by id or by the same text), no "running normally again" notices.
   const newOnes = new Map<string, { d: Disruption; route: SavedRoute }>();
+  const texts = new Set<string>();
+  /** Already-told notices seen again in this run: they stay "told" for as long as they last. */
+  const stillThere = new Set<string>();
+  const consider = (d: Disruption, route: SavedRoute) => {
+    const key = `d:${d.id}`;
+    const tkey = textKey(d);
+    if (record.sent[key] || record.sent[tkey]) {
+      for (const k of [key, tkey]) if (record.sent[k]) stillThere.add(k);
+      return;
+    }
+    if (newOnes.has(key) || texts.has(tkey)) return;
+    texts.add(tkey);
+    newOnes.set(key, { d, route });
+  };
   for (const route of data.routes) {
     for (const q of routeQueries(route)) {
       const cacheKey = JSON.stringify(q);
@@ -70,9 +86,27 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
             .catch(() => []),
         );
       }
-      for (const d of await cache.get(cacheKey)!) {
-        const key = `d:${d.id}`;
-        if (isPushWorthy(d) && !record.sent[key] && !newOnes.has(key)) newOnes.set(key, { d, route });
+      for (const d of await cache.get(cacheKey)!) if (isPushWorthy(d)) consider(d, route);
+    }
+  }
+  // STIB: one network list per run. Strikes concern every route that uses STIB; an incident only the
+  // routes that use the line it is about.
+  const usesStib = (r: SavedRoute) => r.mode === "commute" && (r.watch?.lines.some((l) => l.startsWith("stib:")) || r.from_id?.startsWith("stib:") || r.to_id?.startsWith("stib:"));
+  const stibRoutes = data.routes.filter(usesStib);
+  if (stibRoutes.length) {
+    if (!cache.has("stib-all")) {
+      cache.set(
+        "stib-all",
+        callTool<DisruptionsResult>(env, "disruptions", { operator: "stib", limit: 30 })
+          .then((r) => r.disruptions)
+          .catch(() => []),
+      );
+    }
+    for (const d of await cache.get("stib-all")!) {
+      if (d.type === "strike") consider(d, stibRoutes[0]);
+      else if (isPushWorthy(d)) {
+        const route = stibRoutes.find((r) => stibConcerns(d, r));
+        if (route) consider(d, route);
       }
     }
   }
@@ -86,10 +120,16 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
           .catch(() => []),
       );
     }
-    for (const d of await cache.get("national")!) {
-      const key = `d:${d.id}`;
-      if (!record.sent[key] && !newOnes.has(key)) newOnes.set(key, { d, route: { ...data.routes[0], name: "all your routes" } });
-    }
+    for (const d of await cache.get("national")!) consider(d, { ...data.routes[0], name: "all your routes" });
+  }
+  // At most a few disruption pushes a day; strikes always get through.
+  const today = brusselsDate(now);
+  const toldToday = Object.keys(record.sent).filter((k) => k.startsWith(`n:${today}:`)).length;
+  let room = Math.max(0, MAX_DISRUPTION_PUSHES_PER_DAY - toldToday);
+  for (const [key, { d }] of [...newOnes]) {
+    if (d.type === "strike") continue;
+    if (room > 0) room--;
+    else newOnes.delete(key);
   }
 
   const found = [...newOnes.entries()];
@@ -97,7 +137,8 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
     // Several at once: one summary instead of a burst of notifications.
     const strikes = found.filter(([, x]) => x.d.type === "strike").length;
     messages.push({
-      key: found.map(([k]) => k).join("|"),
+      key: found.flatMap(([k, x]) => [k, textKey(x.d)]).join("|"),
+      counts: strikes < found.length,
       message: {
         title: strikes ? `${strikes} strike${strikes > 1 ? "s" : ""} + other disruptions on your routes` : `${found.length} disruptions on your routes`,
         body: clip(found.map(([, x]) => headline(x.d)).join(" · "), 180),
@@ -108,7 +149,8 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
   } else {
     for (const [key, { d, route }] of found) {
       messages.push({
-        key,
+        key: `${key}|${textKey(d)}`,
+        counts: d.type !== "strike",
         message: {
           title: `${d.type === "strike" ? "Strike" : "Disruption"} on ${route.name} (${d.operator.toUpperCase()})`,
           body: clip(headline(d), 180),
@@ -123,17 +165,7 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
   //    Sources: national SNCB strikes, STIB's network-wide notices, and strikes found at route stations.
   if (data.routes.length) {
     const strikes: Disruption[] = [...((await cache.get("national")) ?? [])];
-    if (routeOperators(data.routes).has("stib")) {
-      if (!cache.has("stib-strikes")) {
-        cache.set(
-          "stib-strikes",
-          callTool<DisruptionsResult>(env, "disruptions", { operator: "stib", limit: 30 })
-            .then((r) => r.disruptions.filter((d) => d.type === "strike"))
-            .catch(() => []),
-        );
-      }
-      strikes.push(...(await cache.get("stib-strikes")!));
-    }
+    strikes.push(...((await cache.get("stib-all")) ?? []).filter((d) => d.type === "strike"));
     for (const route of data.routes) for (const q of routeQueries(route)) strikes.push(...((await cache.get(JSON.stringify(q))) ?? []));
     for (const eve of strikeTomorrow(data.routes, strikes, now.getTime())) {
       if (record.sent[eve.key]) continue;
@@ -161,10 +193,20 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
     }
   }
 
-  if (!messages.length) return 0;
+  // Nothing new: only note (at most once a day) that told notices are still there, so a disruption that
+  // lasts for weeks isn't announced again when its "told" mark would have expired.
+  const refresh = [...stillThere].filter((k) => now.getTime() - Date.parse(record.sent[k]) > 86_400_000);
+  if (!messages.length) {
+    if (refresh.length) {
+      for (const k of refresh) record.sent[k] = now.toISOString();
+      await env.DATA.put(pushKey(deviceId), JSON.stringify(record));
+    }
+    return 0;
+  }
+  for (const k of refresh) record.sent[k] = now.toISOString();
 
   let sentCount = 0;
-  for (const { key, message } of messages) {
+  for (const { key, message, counts } of messages) {
     const result = await sendPush(env, record.subscription, message);
     if (result.gone) {
       // The phone unsubscribed or the app was removed: stop checking this device.
@@ -174,6 +216,7 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
     if (result.ok) {
       sentCount++;
       for (const k of key.split("|")) record.sent[k] = now.toISOString();
+      if (counts) record.sent[`n:${today}:${Object.keys(record.sent).filter((k) => k.startsWith(`n:${today}:`)).length + 1}`] = now.toISOString();
     }
   }
   const cutoff = now.getTime() - SENT_KEEP_MS;

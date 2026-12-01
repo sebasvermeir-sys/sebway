@@ -2,14 +2,14 @@ import Anthropic from "@anthropic-ai/sdk";
 import { analyzeJourneys, neededMinutes } from "./alerts";
 import { attachRouteDisruptions } from "./route-disruptions";
 import { brusselsToIso, findPlaces, planTrip, TransitousError, type Place } from "./transitous";
-import { fastTripsOnly, hasLongWalk, improveTrips, preferRides, refreshTrainLegs, saferStarts, SHORT_WALK_MIN, type TrainStatus } from "./trip-fixes";
+import { fastTripsOnly, hasLongWalk, improveTrips, preferRides, refreshTrainLegs, saferStarts, SHORT_WALK_MIN, STRIKE_WALK_MIN, strikeProofTrips, type TrainStatus } from "./trip-fixes";
 
 /** Live SNCB data for one train (iRail via the MCP). */
 export const liveTrain = (env: Env) => (id: string, date: string) => callTool<TrainStatus>(env, "train_status", { train_id: id, date });
 import type { Journey, Stop } from "./types";
 import { liveTtl, pushKey, runLiveJourneys, runScheduledChecks, type PushRecord } from "./notify";
 import { cleanTrip, LIVE_TAG, liveKey, startMessage, type LiveRecord } from "./live-journey";
-import { isValidSubscription, sendPush } from "./push";
+import { hasUsableKey, isValidSubscription, sendPush } from "./push";
 import { deviceKey, EMPTY, loadUserData, saveUserData, UserDataError } from "./userdata";
 import { ChatInputError, checkClaudeKey, parseChatInput, readClaudeKey, runChat } from "./chat";
 import { callTool, McpToolError, publicMessage } from "./mcp";
@@ -313,7 +313,7 @@ async function handlePush(req: Request, env: Env, path: string): Promise<Respons
     if (req.method !== "PUT") return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use PUT or DELETE" } }, 405);
     const body = await readJson(req, 4_000);
     const subscription = (body as { subscription?: unknown })?.subscription;
-    if (!isValidSubscription(subscription)) throw new BadInput("Not a valid push subscription");
+    if (!isValidSubscription(subscription) || !(await hasUsableKey(subscription))) throw new BadInput("Not a valid push subscription");
     const existing = await env.DATA.get<PushRecord>(pushKey(deviceId), "json");
     const record: PushRecord = {
       subscription: { endpoint: subscription.endpoint, keys: { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth } },
@@ -457,7 +457,42 @@ async function handleTrip(env: Env, q: URLSearchParams) {
   const avoid = noRail ? "rail" : null;
   if (q.get("disruptions") === "0") return { ...plan, avoid, journeys: analyzed };
   const { journeys, route_disruptions } = await attachRouteDisruptions(env, analyzed);
-  return { ...plan, avoid, journeys, route_disruptions };
+
+  // Strike day and (almost) every trip uses the striking operator: plan around it.
+  const struck = new Set(journeys.flatMap((j) => j.strike?.operators ?? []));
+  if (!struck.size || noRail || journeys.filter((j) => !j.strike).length >= 2) return { ...plan, avoid, journeys, route_disruptions };
+  const when = { date, time, arriveBy };
+  const proof = await strikeProofTrips(
+    struck,
+    {
+      noRail: () => planTrip(from, to, { ...when, noRail: true }).then((p) => p.journeys),
+      railOnly: () => planTrip(from, to, { ...when, railOnly: true, maxWalkMin: STRIKE_WALK_MIN }).then((p) => p.journeys),
+      wide: () => planTrip(from, to, { ...when, results: 8 }).then((p) => p.journeys),
+      tail: (station, at) => planTrip(station, to, { at, results: 3 }).then((p) => p.journeys),
+    },
+    neededMinutes,
+    earliest,
+  ).catch(() => []);
+  if (!proof.length) return { ...plan, avoid, journeys, route_disruptions };
+  // Live train data and the same checks as every other trip; anything still hit by a strike is dropped.
+  const checked = await attachRouteDisruptions(env, analyzeJourneys(await improveTrips(proof, liveTrain(env)), null));
+  const known = new Set(journeys.map((j) => `${j.leave_by}|${j.arrive_at}`));
+  const safe = checked.journeys.filter((j) => !j.strike && !known.has(`${j.leave_by}|${j.arrive_at}`));
+  // Order: trips that avoid the strike (the planner's own first), then the ones that may not run.
+  const ordered = [...journeys.filter((j) => !j.strike), ...safe, ...journeys.filter((j) => j.strike)];
+  const firstOk = ordered.find((j) => !j.strike && j.analysis.level === "ok") ?? ordered[0];
+  const position = new Map(journeys.map((j, i) => [i, ordered.indexOf(j)]));
+  const merged = ordered.map((j) => ({
+    ...j,
+    analysis: {
+      ...j.analysis,
+      recommended: j === firstOk,
+      // "Take this one instead" pointed at a place in its own list: the planner's trips moved, the new ones have none.
+      alternative: safe.includes(j) ? null : j.analysis.alternative && { ...j.analysis.alternative, journey_index: position.get(j.analysis.alternative.journey_index) ?? j.analysis.alternative.journey_index },
+    },
+  }));
+  const items = [...new Map([...route_disruptions.items, ...checked.route_disruptions.items].map((d) => [d.id, d])).values()];
+  return { ...plan, avoid, journeys: merged, route_disruptions: { ...route_disruptions, items, checked: [...new Set([...route_disruptions.checked, ...checked.route_disruptions.checked])] } };
 }
 
 function buildArgs(route: Route, q: URLSearchParams): Record<string, unknown> {

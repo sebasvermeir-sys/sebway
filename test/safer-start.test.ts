@@ -91,3 +91,43 @@ test("a long final walk is swapped for a bus on the same train when it's not muc
   // Short walks are left alone.
   assert.equal(preferRides([bus], [walking])[0], bus);
 });
+
+test("strike at a local operator: trains only, and a bus of an operator not on strike for the last stretch", async () => {
+  const { strikeProofTrips } = await import("../src/trip-fixes.ts");
+  const [full] = toJourneys(plan); // metro (STIB) → train (SNCB) → bus (De Lijn)
+  const train = full.legs[1];
+  const bus = full.legs[2];
+  // What "trains only" returns: a long walk, the train, a 26-minute walk at the end.
+  const railOnly: Journey = { ...full, legs: [{ ...train, transfer_before: null }], transfers: 0, walk_start_min: 16, walk_end_min: 26, leave_by: plus(train.departure.scheduled, -16)!, arrive_at: plus(train.arrival.scheduled, 26)! };
+  // From the station on: the De Lijn bus, 6 minutes after the train arrives.
+  const tailBus = shiftLeg({ ...bus, transfer_before: null }, minutes(bus.departure.scheduled, train.arrival.scheduled) + 6);
+  const tail: Journey = { ...full, legs: [tailBus], transfers: 0, walk_start_min: 3, walk_end_min: 4, leave_by: plus(tailBus.departure.scheduled, -3)!, arrive_at: plus(tailBus.arrival.scheduled, 4)! };
+  const asked: string[] = [];
+  const out = await strikeProofTrips(
+    new Set(["stib"]),
+    {
+      noRail: async () => (asked.push("noRail"), []),
+      railOnly: async () => (asked.push("railOnly"), [railOnly, full]), // `full` uses the metro: dropped
+      wide: async () => (asked.push("wide"), []),
+      tail: async (from) => (asked.push(`tail from ${from.name}`), [tail]),
+    },
+    neededMinutes,
+  );
+  assert.deepEqual(asked, ["railOnly", `tail from ${train.to.name}`]);
+  assert.equal(out.length, 1);
+  assert.deepEqual(out[0].legs.map((l) => l.operator), ["sncb", "delijn"]);
+  assert.deepEqual(out[0].strike_proof, { avoids: ["stib"] });
+  assert.equal(out[0].walk_end_min, 4);
+  assert.equal(out[0].arrive_at, tail.arrive_at);
+  assert.equal(out[0].legs[1].transfer_before?.walk_min, 3);
+});
+
+test("SNCB strike: without trains; nothing found that way falls back to a wider search", async () => {
+  const { strikeProofTrips } = await import("../src/trip-fixes.ts");
+  const [full] = toJourneys(plan);
+  const busOnly: Journey = { ...full, legs: [{ ...full.legs[2], transfer_before: null }], transfers: 0 };
+  const a = await strikeProofTrips(new Set(["sncb"]), { noRail: async () => [busOnly, full], railOnly: async () => [], wide: async () => [], tail: async () => [] }, neededMinutes);
+  assert.deepEqual(a.map((j) => j.legs.map((l) => l.operator)), [["delijn"]]);
+  const b = await strikeProofTrips(new Set(["sncb"]), { noRail: async () => { throw new Error("planner down"); }, railOnly: async () => [], wide: async () => [busOnly], tail: async () => [] }, neededMinutes);
+  assert.equal(b.length, 1);
+});

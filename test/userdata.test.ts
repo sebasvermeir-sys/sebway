@@ -26,3 +26,11 @@ test("routes keep their emoji and the auto flag with the places they come from",
   assert.equal(plain.auto, undefined);
   assert.equal(plain.emoji, undefined);
 });
+
+test("what a route uses is kept when well-formed: stations, and lines with their operator", () => {
+  const { routes } = sanitize({
+    routes: [{ name: "Commute", mode: "commute", from: "A", to: "B", watch: { stations: ["Bruxelles-Midi", "Bruxelles-Midi", "", 7], lines: ["stib:M6", "delijn:B9a", "M6", "stib:<script>", "x".repeat(40)] } }],
+  });
+  assert.deepEqual(routes[0].watch, { stations: ["Bruxelles-Midi"], lines: ["stib:M6", "delijn:B9a"] });
+  assert.equal("watch" in sanitize({ routes: [{ name: "R", mode: "train", from: "A", to: "B", watch: { lines: ["nope"] } }] }).routes[0], false);
+});
