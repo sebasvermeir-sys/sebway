@@ -368,14 +368,20 @@ export function preferRides(journeys: Journey[], alternatives: Journey[], earlie
 
 /** Longest walk to or from a station on a strike-proof trip (minutes). */
 export const STRIKE_WALK_MIN = 30;
+/** The "less walking" option: the walk to the first station is at most this (minutes)… */
+export const STRIKE_NEAR_WALK_MIN = 12;
+/** …and it is only offered when that saves at least this much walking over the fastest option. */
+const NEAR_SAVES_MIN = 5;
 /** Last-stretch replans per search (light use of Transitous). */
-const MAX_TAIL_REPLANS = 2;
+const MAX_TAIL_REPLANS = 3;
 
 export interface StrikePlanners {
   /** Without trains (SNCB strike). */
   noRail: () => Promise<Journey[]>;
   /** Trains only, walking up to STRIKE_WALK_MIN at both ends (strike at a local operator). */
   railOnly: () => Promise<Journey[]>;
+  /** Trains only from a station close by (walk up to STRIKE_NEAR_WALK_MIN), even when that takes longer. */
+  railNear: () => Promise<Journey[]>;
   /** Everything, more options: some may happen to avoid the strike. */
   wide: () => Promise<Journey[]>;
   /** From a station to the destination, leaving at an ISO time. */
@@ -412,7 +418,16 @@ export async function strikeProofTrips(
   if (struck.has("sncb")) {
     found.push(...(await plan.noRail().catch(() => [])).filter(clear));
   } else {
-    const rail = (await plan.railOnly().catch(() => [])).filter(clear).slice(0, 3);
+    const [fast, near] = await Promise.all([plan.railOnly().catch(() => []), plan.railNear().catch(() => [])]);
+    const fastest = fast.filter(clear).slice(0, 2);
+    // Plan B for who'd rather not walk far: the nearest station, even with an extra change.
+    const farWalk = Math.min(...fastest.map((j) => j.walk_start_min ?? 0));
+    const lazy = near
+      .filter(clear)
+      .filter((j) => !fastest.length || (j.walk_start_min ?? 0) <= farWalk - NEAR_SAVES_MIN)
+      .slice(0, fastest.length ? 1 : 3)
+      .map((j) => (fastest.length ? { ...j, strike_proof: { avoids: [...struck], walk_saved_min: farWalk - (j.walk_start_min ?? 0) } } : j));
+    const rail = [...fastest, ...lazy];
     const tails = new Map<string, Promise<Journey[]>>();
     for (const j of rail) {
       const last = j.legs[j.legs.length - 1];
@@ -446,5 +461,5 @@ export async function strikeProofTrips(
     })
     .sort((a, b) => Date.parse(a.arrive_at ?? "") - Date.parse(b.arrive_at ?? ""))
     .slice(0, 4)
-    .map((j) => ({ ...j, strike_proof: { avoids: [...struck] } }));
+    .map((j) => ({ ...j, strike_proof: j.strike_proof ?? { avoids: [...struck] } }));
 }

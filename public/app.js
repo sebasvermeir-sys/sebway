@@ -907,7 +907,9 @@ function journeyCard(j, disruptionsById = new Map(), mapIndex = null) {
   const sp = j.strike_proof;
   const longWalks = [j.walk_start_min, j.walk_end_min].filter((m) => m >= 10);
   const proof = sp
-    ? `<div class="safer-start strike-proof">🛡 Strike-proof: no ${esc(opNames(sp.avoids))} vehicle on this trip${longWalks.length ? ` (with a ${Math.max(...longWalks)} min walk instead)` : ""}.</div>`
+    ? sp.walk_saved_min
+      ? `<div class="safer-start strike-proof">🛡 Strike-proof, less walking: no ${esc(opNames(sp.avoids))} vehicle, and only ${j.walk_start_min} min on foot to the station (${sp.walk_saved_min} min less than the fastest way).</div>`
+      : `<div class="safer-start strike-proof">🛡 Strike-proof: no ${esc(opNames(sp.avoids))} vehicle on this trip${longWalks.length ? ` (with a ${Math.max(...longWalks)} min walk instead)` : ""}.</div>`
     : "";
   const lessWalk = lw
     ? `<div class="safer-start">🚌 Takes a bus instead of ${lw.saved_min} more minutes of walking${lw.later_min > 0 ? ` (arrives ${lw.later_min} min later)` : ""}.</div>`
@@ -3811,7 +3813,7 @@ if ("serviceWorker" in navigator) {
 // delete the Home Screen icon and set everything up again.
 
 /** Must match CACHE ("sebway-vNN") in public/sw.js; a unit test checks they're the same. */
-const APP_VERSION = 63;
+const APP_VERSION = 64;
 let updateChecked = 0;
 
 async function latestVersion() {

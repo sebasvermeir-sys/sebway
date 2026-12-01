@@ -108,6 +108,7 @@ test("strike at a local operator: trains only, and a bus of an operator not on s
     {
       noRail: async () => (asked.push("noRail"), []),
       railOnly: async () => (asked.push("railOnly"), [railOnly, full]), // `full` uses the metro: dropped
+      railNear: async () => [],
       wide: async () => (asked.push("wide"), []),
       tail: async (from) => (asked.push(`tail from ${from.name}`), [tail]),
     },
@@ -126,8 +127,26 @@ test("SNCB strike: without trains; nothing found that way falls back to a wider 
   const { strikeProofTrips } = await import("../src/trip-fixes.ts");
   const [full] = toJourneys(plan);
   const busOnly: Journey = { ...full, legs: [{ ...full.legs[2], transfer_before: null }], transfers: 0 };
-  const a = await strikeProofTrips(new Set(["sncb"]), { noRail: async () => [busOnly, full], railOnly: async () => [], wide: async () => [], tail: async () => [] }, neededMinutes);
+  const a = await strikeProofTrips(new Set(["sncb"]), { noRail: async () => [busOnly, full], railOnly: async () => [], railNear: async () => [], wide: async () => [], tail: async () => [] }, neededMinutes);
   assert.deepEqual(a.map((j) => j.legs.map((l) => l.operator)), [["delijn"]]);
-  const b = await strikeProofTrips(new Set(["sncb"]), { noRail: async () => { throw new Error("planner down"); }, railOnly: async () => [], wide: async () => [busOnly], tail: async () => [] }, neededMinutes);
+  const b = await strikeProofTrips(new Set(["sncb"]), { noRail: async () => { throw new Error("planner down"); }, railOnly: async () => [], railNear: async () => [], wide: async () => [busOnly], tail: async () => [] }, neededMinutes);
   assert.equal(b.length, 1);
+});
+
+test("strike plan B: the nearest station with less walking is offered next to the fastest way", async () => {
+  const { strikeProofTrips } = await import("../src/trip-fixes.ts");
+  const [full] = toJourneys(plan);
+  const train = { ...full.legs[1], transfer_before: null };
+  const rail = (walk: number, later: number): Journey => {
+    const t = shiftLeg(train, later);
+    return { ...full, legs: [t], transfers: 0, walk_start_min: walk, walk_end_min: 4, leave_by: plus(t.departure.scheduled, -walk)!, arrive_at: plus(t.arrival.scheduled, 4)! };
+  };
+  const planners = (near: Journey[]) => ({ noRail: async () => [], railOnly: async () => [rail(16, 0)], railNear: async () => near, wide: async () => [], tail: async () => [] });
+  // 10 min to the station instead of 16, arriving 19 min later: offered as the second option.
+  const out = await strikeProofTrips(new Set(["stib"]), planners([rail(10, 19)]), neededMinutes);
+  assert.deepEqual(out.map((j) => j.walk_start_min), [16, 10]);
+  assert.equal(out[0].strike_proof?.walk_saved_min, undefined);
+  assert.deepEqual(out[1].strike_proof, { avoids: ["stib"], walk_saved_min: 6 });
+  // A "near" trip that walks about as far isn't a plan B.
+  assert.equal((await strikeProofTrips(new Set(["stib"]), planners([rail(14, 19)]), neededMinutes)).length, 1);
 });

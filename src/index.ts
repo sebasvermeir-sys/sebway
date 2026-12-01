@@ -2,7 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { analyzeJourneys, neededMinutes } from "./alerts";
 import { attachRouteDisruptions } from "./route-disruptions";
 import { brusselsToIso, findPlaces, planTrip, TransitousError, type Place } from "./transitous";
-import { fastTripsOnly, hasLongWalk, improveTrips, preferRides, refreshTrainLegs, saferStarts, SHORT_WALK_MIN, STRIKE_WALK_MIN, strikeProofTrips, type TrainStatus } from "./trip-fixes";
+import { fastTripsOnly, hasLongWalk, improveTrips, preferRides, refreshTrainLegs, saferStarts, SHORT_WALK_MIN, STRIKE_NEAR_WALK_MIN, STRIKE_WALK_MIN, strikeProofTrips, type TrainStatus } from "./trip-fixes";
 
 /** Live SNCB data for one train (iRail via the MCP). */
 export const liveTrain = (env: Env) => (id: string, date: string) => callTool<TrainStatus>(env, "train_status", { train_id: id, date });
@@ -467,6 +467,7 @@ async function handleTrip(env: Env, q: URLSearchParams) {
     {
       noRail: () => planTrip(from, to, { ...when, noRail: true }).then((p) => p.journeys),
       railOnly: () => planTrip(from, to, { ...when, railOnly: true, maxWalkMin: STRIKE_WALK_MIN }).then((p) => p.journeys),
+      railNear: () => planTrip(from, to, { ...when, railOnly: true, maxWalkMin: STRIKE_WALK_MIN, maxStartWalkMin: STRIKE_NEAR_WALK_MIN }).then((p) => p.journeys),
       wide: () => planTrip(from, to, { ...when, results: 8 }).then((p) => p.journeys),
       tail: (station, at) => planTrip(station, to, { at, results: 3 }).then((p) => p.journeys),
     },

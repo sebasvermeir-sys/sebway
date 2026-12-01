@@ -86,7 +86,7 @@ export function brusselsToIso(date: string, hm: string): string {
 export async function planTrip(
   from: Place,
   to: Place,
-  opts: { date?: string; time?: string; arriveBy?: boolean; at?: string; results?: number; light?: boolean; maxWalkMin?: number; noRail?: boolean; railOnly?: boolean } = {},
+  opts: { date?: string; time?: string; arriveBy?: boolean; at?: string; results?: number; light?: boolean; maxWalkMin?: number; maxStartWalkMin?: number; noRail?: boolean; railOnly?: boolean } = {},
 ): Promise<{ meta: Meta; query: { from: Place; to: Place; time: string | null; arrive_by: boolean }; journeys: Journey[] }> {
   const params = new URLSearchParams({
     fromPlace: `${from.lat.toFixed(6)},${from.lon.toFixed(6)}`,
@@ -113,6 +113,8 @@ export async function planTrip(
     params.set("maxPreTransitTime", String(opts.maxWalkMin * 60));
     params.set("maxPostTransitTime", String(opts.maxWalkMin * 60));
   }
+  // A shorter walk to the first stop only (the walk from the last stop keeps its own limit).
+  if (opts.maxStartWalkMin) params.set("maxPreTransitTime", String(opts.maxStartWalkMin * 60));
   let time: string | null = opts.at ?? null;
   if (!time && (opts.time || opts.date)) {
     const date = opts.date ?? new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Brussels" }).format(new Date());
