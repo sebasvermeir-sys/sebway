@@ -3863,13 +3863,24 @@ if ("serviceWorker" in navigator) {
 // delete the Home Screen icon and set everything up again.
 
 /** Must match CACHE ("sebway-vNN") in public/sw.js; a unit test checks they're the same. */
-const APP_VERSION = 65;
+const APP_VERSION = 66;
 let updateChecked = 0;
+
+/** A newer version exists, but its number couldn't be read. */
+const NEWER_UNKNOWN = 1e9;
 
 async function latestVersion() {
   const res = await fetch(`/sw.js?check=${Date.now()}`, { cache: "no-store" });
   const m = res.ok ? /sebway-v(\d+)/.exec(await res.text()) : null;
-  return m ? Number(m[1]) : null;
+  const seen = m ? Number(m[1]) : null;
+  // Second opinion from the browser itself, which fetches the helper file straight from the server:
+  // a newer helper found there means a newer version, whatever the first answer said.
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    await reg?.update();
+    if ((reg?.installing || reg?.waiting) && !(seen > APP_VERSION)) return NEWER_UNKNOWN;
+  } catch {}
+  return seen;
 }
 
 async function applyUpdate() {
@@ -3911,7 +3922,7 @@ async function checkForUpdate({ quiet = true } = {}) {
   const newer = latest > APP_VERSION;
   $("#update-now").hidden = !newer;
   if (newer) {
-    if (!quiet) status.textContent = `Version ${latest} is available (you have ${APP_VERSION}).`;
+    if (!quiet) status.textContent = latest === NEWER_UNKNOWN ? `A newer version is available (you have ${APP_VERSION}).` : `Version ${latest} is available (you have ${APP_VERSION}).`;
     else showUpdateBanner(latest);
   } else if (!quiet) status.textContent = `You're up to date (version ${APP_VERSION}).`;
 }
