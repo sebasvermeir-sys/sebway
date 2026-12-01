@@ -150,3 +150,40 @@ test("strike plan B: the nearest station with less walking is offered next to th
   // A "near" trip that walks about as far isn't a plan B.
   assert.equal((await strikeProofTrips(new Set(["stib"]), planners([rail(14, 19)]), neededMinutes)).length, 1);
 });
+
+test("strike plan B goes through the preferred station when it is on the way", async () => {
+  const { strikeProofTrips, stationOnTheWay } = await import("../src/trip-fixes.ts");
+  // Trône → Ghent: Bruxelles-Midi is on the way, Antwerp and Trône itself are not.
+  const trone = { lat: 50.8407, lon: 4.3657 }, gent = { lat: 51.0405, lon: 3.7275 };
+  const midi = { name: "Bruxelles-Midi", lat: 50.8358, lon: 4.336 }, antwerp = { name: "Antwerpen-Centraal", lat: 51.2172, lon: 4.4211 };
+  assert.equal(stationOnTheWay(trone, gent, [antwerp, midi])?.name, "Bruxelles-Midi");
+  assert.equal(stationOnTheWay(trone, gent, [antwerp]), null);
+  assert.equal(stationOnTheWay(midi, gent, [midi]), null); // already starting there
+
+  const [full] = toJourneys(plan);
+  const train = { ...full.legs[1], transfer_before: null };
+  const leg = (later: number, from: string, to: string, id: string) => ({ ...shiftLeg(train, later), vehicle_id: id, from: { ...train.from, name: from }, to: { ...train.to, name: to } });
+  const trip = (legs: Leg[], walkStart: number, walkEnd: number): Journey => ({ ...full, legs, transfers: legs.length - 1, walk_start_min: walkStart, walk_end_min: walkEnd, leave_by: plus(legs[0].departure.scheduled, -walkStart)!, arrive_at: plus(legs[legs.length - 1].arrival.scheduled, walkEnd)! });
+  const fastest = trip([leg(0, "Bruxelles-Central", "Gent-Sint-Pieters", "IC 1")], 16, 4);
+  const toMidi = trip([leg(-20, "Bruxelles-Luxembourg", "Bruxelles-Midi", "S 8")], 10, 0); // arrives when the fixture train does, minus 20
+  const arrivesMidi = toMidi.legs[0].arrival.scheduled!;
+  const fromMidi = trip([{ ...leg(0, "Bruxelles-Midi", "Gent-Sint-Pieters", "IC 2"), departure: { ...train.departure, scheduled: plus(arrivesMidi, 8), expected: null }, arrival: { ...train.arrival, scheduled: plus(arrivesMidi, 38), expected: null } }], 0, 4);
+  const asked: string[] = [];
+  const out = await strikeProofTrips(
+    new Set(["stib"]),
+    {
+      noRail: async () => [], wide: async () => [], tail: async () => [],
+      railOnly: async () => [fastest],
+      railNear: async () => [trip([leg(5, "Bruxelles-Luxembourg", "Bruxelles-Nord", "IC 3")], 10, 4)],
+      via: { name: "Bruxelles-Midi", first: async () => [toMidi], second: async (at) => (asked.push(at), [fromMidi]) },
+    },
+    neededMinutes,
+  );
+  assert.equal(asked.length, 1);
+  const b = out.find((j) => j.strike_proof?.via);
+  assert.deepEqual(b?.legs.map((l) => `${l.from.name}→${l.to.name}`), ["Bruxelles-Luxembourg→Bruxelles-Midi", "Bruxelles-Midi→Gent-Sint-Pieters"]);
+  assert.equal(b?.strike_proof?.via, "Bruxelles-Midi");
+  // With a preferred station on the way, the "nearest station" plan B (via Nord) is not offered as well.
+  assert.equal(out.some((j) => j.legs.some((l) => l.to.name === "Bruxelles-Nord")), false);
+  assert.equal(out.length, 2);
+});

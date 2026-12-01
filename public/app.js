@@ -69,7 +69,7 @@ const movedIn = (() => {
 // Kept on the device and copied to the server (by device id) so saved routes can be checked for
 // disruptions in the background. The Claude key is never part of this.
 
-const EMPTY_DATA = { version: 1, places: [], routes: [], boards: [], passes: [], walk_min: 10 };
+const EMPTY_DATA = { version: 1, places: [], stations: [], routes: [], boards: [], passes: [], walk_min: 10 };
 let userData = { ...EMPTY_DATA, ...store.get("userData", { walk_min: store.get("walkMin", 10) }) };
 let syncTimer;
 
@@ -77,8 +77,8 @@ function saveUserData() {
   store.set("userData", userData);
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
-    const { version, places, routes, boards, passes, walk_min } = userData;
-    api("/api/me", { method: "PUT", body: { version, places, routes, boards, passes, walk_min } }).catch(() => {
+    const { version, places, stations, routes, boards, passes, walk_min } = userData;
+    api("/api/me", { method: "PUT", body: { version, places, stations, routes, boards, passes, walk_min } }).catch(() => {
       // Offline or rate-limited: the local copy is the source of truth; next save retries.
     });
   }, 800);
@@ -90,9 +90,9 @@ async function importMovedData(oldId) {
     const res = await fetch("/api/me", { headers: { "X-Device-Id": oldId } });
     const remote = await res.json();
     if (!res.ok || !remote.updated_at) return;
-    const { version, places, routes, boards, passes, walk_min } = { ...EMPTY_DATA, ...remote };
+    const { version, places, stations, routes, boards, passes, walk_min } = { ...EMPTY_DATA, ...remote };
     // Saved under this phone's own id (the server checks and cleans it again).
-    userData = { ...EMPTY_DATA, ...(await api("/api/me", { method: "PUT", body: { version, places, routes, boards, passes, walk_min } })) };
+    userData = { ...EMPTY_DATA, ...(await api("/api/me", { method: "PUT", body: { version, places, stations, routes, boards, passes, walk_min } })) };
     store.set("userData", userData);
     renderHome();
     fetch("/api/me", { method: "DELETE", headers: { "X-Device-Id": oldId } }).catch(() => {});
@@ -744,7 +744,7 @@ async function searchTrip({ quiet = false } = {}) {
     lastRequest =
       mode === "train"
         ? { path: "/api/journey", params: { from, to, date, time, arrive_by: arriveBy, results: 4, walk: userData.walk_min }, toName: form.to }
-        : { path: "/api/trip", params: { from, to, from_lat: fc.lat, from_lon: fc.lon, from_name: form.from, to_lat: tc.lat, to_lon: tc.lon, to_name: form.to, date, time, arrive_by: arriveBy, avoid: avoidRail ? "rail" : undefined }, toName: form.to, toCoords: tc };
+        : { path: "/api/trip", params: { from, to, from_lat: fc.lat, from_lon: fc.lon, from_name: form.from, to_lat: tc.lat, to_lon: tc.lon, to_name: form.to, date, time, arrive_by: arriveBy, avoid: avoidRail ? "rail" : undefined, prefer: preferParam() }, toName: form.to, toCoords: tc };
     const url = `${lastRequest.path}?${qs(lastRequest.params)}`;
     let data = await api(url, { signal: tripController.signal });
     // An empty answer is often a hiccup at the data source: ask once more before saying "no connections".
@@ -791,6 +791,9 @@ async function searchTrip({ quiet = false } = {}) {
     $("#search").disabled = false;
   }
 }
+
+/** The preferred stations as one query value ("lat,lon,name|…"), for strike-day plan B. */
+const preferParam = () => (userData.stations ?? []).map((s) => `${s.lat},${s.lon},${s.name.replace(/[|]/g, " ")}`).join("|") || undefined;
 
 /** Required credit for the door-to-door planner (transitous.org/api). */
 const transitousCredit = () =>
@@ -907,7 +910,9 @@ function journeyCard(j, disruptionsById = new Map(), mapIndex = null) {
   const sp = j.strike_proof;
   const longWalks = [j.walk_start_min, j.walk_end_min].filter((m) => m >= 10);
   const proof = sp
-    ? sp.walk_saved_min
+    ? sp.via
+      ? `<div class="safer-start strike-proof">🛡 Strike-proof plan B via ${esc(sp.via)}, your preferred station: no ${esc(opNames(sp.avoids))} vehicle on this trip.</div>`
+      : sp.walk_saved_min
       ? `<div class="safer-start strike-proof">🛡 Strike-proof, less walking: no ${esc(opNames(sp.avoids))} vehicle, and only ${j.walk_start_min} min on foot to the station (${sp.walk_saved_min} min less than the fastest way).</div>`
       : `<div class="safer-start strike-proof">🛡 Strike-proof: no ${esc(opNames(sp.avoids))} vehicle on this trip${longWalks.length ? ` (with a ${Math.max(...longWalks)} min walk instead)` : ""}.</div>`
     : "";
@@ -1419,6 +1424,7 @@ function renderSettings() {
   // Filled every time Settings opens (the name may have been typed in the tutorial meanwhile).
   if (document.activeElement !== $("#user-name")) $("#user-name").value = store.get("userName") ?? "";
   renderRoutesManage();
+  renderStationsManage();
   renderPassesManage();
   renderPush();
   $("#claude-key").value = key ?? "";
@@ -2283,6 +2289,50 @@ function openRoute(id) {
   searchTrip();
   $("#results").scrollIntoView({ behavior: scrollMode(), block: "start" });
 }
+
+// ---------- Preferred stations (Settings): used by the strike-day plan B ----------
+
+const MAX_STATIONS = 4;
+
+function renderStationsManage() {
+  const list = userData.stations ?? [];
+  $("#stations-manage").innerHTML = list
+    .map(
+      (s, i) => `
+    <div class="manage-row">
+      <div><strong>${esc(s.name)}</strong></div>
+      <div class="manage-actions"><button type="button" class="btn small" data-remove-station="${i}" aria-label="Remove ${esc(s.name)}">Remove</button></div>
+    </div>`,
+    )
+    .join("");
+  $("#station-form").hidden = list.length >= MAX_STATIONS;
+}
+
+$("#stations-manage").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-remove-station]");
+  if (!b) return;
+  const s = userData.stations[Number(b.dataset.removeStation)];
+  if (!s || !confirm(`Remove ${s.name}?`)) return;
+  userData.stations = userData.stations.filter((x) => x !== s);
+  saveUserData();
+  renderStationsManage();
+});
+
+$("#station-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("#station-stop");
+  if (!input.value.trim() || !(await resolveStop(input, "sncb"))) return;
+  const name = input.value.trim();
+  const { lat, lon } = stopCoords(input);
+  if (!Number.isFinite(lat)) return stopHint(input, "Pick a train station from the list.", "warn");
+  userData.stations = [...(userData.stations ?? []).filter((s) => s.name !== name), { name: name.slice(0, 80), ...(input.dataset.stopId ? { stop_id: input.dataset.stopId } : {}), lat, lon }].slice(0, MAX_STATIONS);
+  stopHint(input);
+  saveUserData();
+  e.target.reset();
+  renderStationsManage();
+  toast(`${name} added`);
+});
+attachStopField($("#station-stop"), $("#station-list"), () => "sncb");
 
 function renderRoutesManage() {
   const box = $("#routes-manage");
@@ -3813,7 +3863,7 @@ if ("serviceWorker" in navigator) {
 // delete the Home Screen icon and set everything up again.
 
 /** Must match CACHE ("sebway-vNN") in public/sw.js; a unit test checks they're the same. */
-const APP_VERSION = 64;
+const APP_VERSION = 65;
 let updateChecked = 0;
 
 async function latestVersion() {

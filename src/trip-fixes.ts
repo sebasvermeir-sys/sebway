@@ -55,7 +55,7 @@ export interface TrainStatus {
   stops: TrainStop[];
 }
 
-function distM(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
+export function distM(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
   const rad = (x: number) => (x * Math.PI) / 180;
   const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;
   return 2 * 6_371_000 * Math.asin(Math.sqrt(h));
@@ -375,7 +375,35 @@ const NEAR_SAVES_MIN = 5;
 /** Last-stretch replans per search (light use of Transitous). */
 const MAX_TAIL_REPLANS = 3;
 
+/** Change time allowed at the preferred station between the two halves of a "via" trip (minutes). */
+const VIA_CHANGE_MIN = 5;
+
+/**
+ * The preferred station that is on the way from A to B, or null: passing through it may not add more
+ * than a third to the straight distance (plus 5 km), and it must not be the start or the end itself.
+ */
+export function stationOnTheWay<S extends { lat: number; lon: number }>(from: { lat: number; lon: number }, to: { lat: number; lon: number }, stations: S[]): S | null {
+  const direct = distM(from, to);
+  let best: S | null = null;
+  let bestVia = Infinity;
+  for (const st of stations) {
+    const a = distM(from, st);
+    const b = distM(st, to);
+    if (a < 500 || b < 500 || a + b > direct * 1.33 + 5000) continue;
+    if (a + b < bestVia) {
+      best = st;
+      bestVia = a + b;
+    }
+  }
+  return best;
+}
+
 export interface StrikePlanners {
+  /**
+   * Plan B through the user's preferred station (when one is on the way): to the station with trains
+   * only, then on from it at an ISO time.
+   */
+  via?: { name: string; first: () => Promise<Journey[]>; second: (at: string) => Promise<Journey[]> };
   /** Without trains (SNCB strike). */
   noRail: () => Promise<Journey[]>;
   /** Trains only, walking up to STRIKE_WALK_MIN at both ends (strike at a local operator). */
@@ -418,7 +446,7 @@ export async function strikeProofTrips(
   if (struck.has("sncb")) {
     found.push(...(await plan.noRail().catch(() => [])).filter(clear));
   } else {
-    const [fast, near] = await Promise.all([plan.railOnly().catch(() => []), plan.railNear().catch(() => [])]);
+    const [fast, near, toVia] = await Promise.all([plan.railOnly().catch(() => []), plan.railNear().catch(() => []), plan.via ? plan.via.first().catch(() => []) : Promise.resolve([] as Journey[])]);
     const fastest = fast.filter(clear).slice(0, 2);
     // Plan B for who'd rather not walk far: the nearest station, even with an extra change.
     const farWalk = Math.min(...fastest.map((j) => j.walk_start_min ?? 0));
@@ -427,7 +455,21 @@ export async function strikeProofTrips(
       .filter((j) => !fastest.length || (j.walk_start_min ?? 0) <= farWalk - NEAR_SAVES_MIN)
       .slice(0, fastest.length ? 1 : 3)
       .map((j) => (fastest.length ? { ...j, strike_proof: { avoids: [...struck], walk_saved_min: farWalk - (j.walk_start_min ?? 0) } } : j));
-    const rail = [...fastest, ...lazy];
+    // Plan B through the preferred station, when the user has one on the way: to it, then on from it.
+    const viaTrips: Journey[] = [];
+    for (const first of plan.via ? toVia.filter(clear).slice(0, 2) : []) {
+      const arr = shown(first.legs[first.legs.length - 1].arrival);
+      const at = add(arr ?? null, VIA_CHANGE_MIN + (first.walk_end_min ?? 0));
+      if (!arr || !at) continue;
+      const onward = (await plan.via!.second(at).catch(() => []))
+        .filter((s) => clear(s) && s.arrive_at && (mins(arr, shown(s.legs[0].departure)) ?? -1) >= VIA_CHANGE_MIN)
+        .sort((x, y) => Date.parse(x.arrive_at!) - Date.parse(y.arrive_at!))[0];
+      if (onward) viaTrips.push({ ...spliceEnd(first, onward), strike_proof: { avoids: [...struck], via: plan.via!.name } });
+    }
+    // The same trains as a fastest trip is no plan B.
+    const trains = (j: Journey) => j.legs.map((l) => `${l.vehicle_id ?? l.line}@${l.departure.scheduled}`).join(">");
+    const viaNew = viaTrips.filter((v) => !fastest.some((f) => trains(f) === trains(v))).slice(0, 1);
+    const rail = [...fastest, ...(viaNew.length ? viaNew : lazy)];
     const tails = new Map<string, Promise<Journey[]>>();
     for (const j of rail) {
       const last = j.legs[j.legs.length - 1];

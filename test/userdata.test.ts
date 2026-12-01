@@ -34,3 +34,9 @@ test("what a route uses is kept when well-formed: stations, and lines with their
   assert.deepEqual(routes[0].watch, { stations: ["Bruxelles-Midi"], lines: ["stib:M6", "delijn:B9a"] });
   assert.equal("watch" in sanitize({ routes: [{ name: "R", mode: "train", from: "A", to: "B", watch: { lines: ["nope"] } }] }).routes[0], false);
 });
+
+test("preferred stations need a name and a position in Belgium; at most 4", () => {
+  const { stations } = sanitize({ stations: [{ name: "Bruxelles-Midi", stop_id: "BE.NMBS.008814001", lat: 50.8358, lon: 4.336 }, { name: "Nowhere" }, { name: "Paris", lat: 48.85, lon: 2.35 }] });
+  assert.deepEqual(stations, [{ name: "Bruxelles-Midi", stop_id: "BE.NMBS.008814001", lat: 50.8358, lon: 4.336 }]);
+  assert.throws(() => sanitize({ stations: Array.from({ length: 5 }, () => ({ name: "X", lat: 50.8, lon: 4.3 })) }));
+});

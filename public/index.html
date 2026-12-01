@@ -216,6 +216,17 @@
       <h2 class="section-title">My places &amp; routes</h2>
       <div class="card" id="routes-manage"></div>
 
+      <h2 class="section-title">Preferred stations</h2>
+      <div class="card">
+        <p class="small muted" style="margin-top:0">Train stations you like to travel through, for example Bruxelles-Midi. On strike days, Sebway's plan B goes through one of them when it's on your way. Leave empty to let Sebway choose.</p>
+        <div id="stations-manage"></div>
+        <form id="station-form" autocomplete="off">
+          <label class="field" data-icon="stop"><span>Add a station</span><input type="text" id="station-stop" list="station-list" required placeholder="Bruxelles-Midi, Leuven, Namur…"></label>
+          <datalist id="station-list"></datalist>
+          <button type="submit" class="btn">Add Station</button>
+        </form>
+      </div>
+
       <h2 class="section-title">Passes</h2>
       <div class="card">
         <div id="passes-manage"></div>

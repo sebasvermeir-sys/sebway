@@ -109,7 +109,7 @@ export interface Journey {
   /** Door-to-door: a bus replaced a long walk at the start or end. */
   less_walking?: { saved_min: number; later_min: number };
   /** Planned around a strike: uses no vehicle of these operators (which are on strike at that time). */
-  strike_proof?: { avoids: string[]; /** The option with the short walk to the station: minutes walked less than on the fastest one. */ walk_saved_min?: number };
+  strike_proof?: { avoids: string[]; /** The option with the short walk to the station: minutes walked less than on the fastest one. */ walk_saved_min?: number; /** Plan B through the user's preferred station. */ via?: string };
 }
 
 export interface PlanJourneyResult {

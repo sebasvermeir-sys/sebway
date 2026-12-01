@@ -2,7 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { analyzeJourneys, neededMinutes } from "./alerts";
 import { attachRouteDisruptions } from "./route-disruptions";
 import { brusselsToIso, findPlaces, planTrip, TransitousError, type Place } from "./transitous";
-import { fastTripsOnly, hasLongWalk, improveTrips, preferRides, refreshTrainLegs, saferStarts, SHORT_WALK_MIN, STRIKE_NEAR_WALK_MIN, STRIKE_WALK_MIN, strikeProofTrips, type TrainStatus } from "./trip-fixes";
+import { fastTripsOnly, hasLongWalk, improveTrips, preferRides, refreshTrainLegs, saferStarts, SHORT_WALK_MIN, stationOnTheWay, STRIKE_NEAR_WALK_MIN, STRIKE_WALK_MIN, strikeProofTrips, type TrainStatus } from "./trip-fixes";
 
 /** Live SNCB data for one train (iRail via the MCP). */
 export const liveTrain = (env: Env) => (id: string, date: string) => callTool<TrainStatus>(env, "train_status", { train_id: id, date });
@@ -462,6 +462,16 @@ async function handleTrip(env: Env, q: URLSearchParams) {
   const struck = new Set(journeys.flatMap((j) => j.strike?.operators ?? []));
   if (!struck.size || noRail || journeys.filter((j) => !j.strike).length >= 2) return { ...plan, avoid, journeys, route_disruptions };
   const when = { date, time, arriveBy };
+  // The user's preferred stations (sent by the app): plan B goes through the one that is on the way.
+  const preferred = (q.get("prefer") ?? "")
+    .split("|")
+    .slice(0, 4)
+    .flatMap((part) => {
+      const [lat, lon, ...name] = part.split(",");
+      const p = { lat: Number(lat), lon: Number(lon), name: name.join(",").trim().slice(0, 80) };
+      return p.name && Number.isFinite(p.lat) && Number.isFinite(p.lon) && inBelgiumArea(p.lat, p.lon) ? [p] : [];
+    });
+  const viaStation = arriveBy ? null : stationOnTheWay(from, to, preferred);
   const proof = await strikeProofTrips(
     struck,
     {
@@ -469,6 +479,19 @@ async function handleTrip(env: Env, q: URLSearchParams) {
       railOnly: () => planTrip(from, to, { ...when, railOnly: true, maxWalkMin: STRIKE_WALK_MIN }).then((p) => p.journeys),
       railNear: () => planTrip(from, to, { ...when, railOnly: true, maxWalkMin: STRIKE_WALK_MIN, maxStartWalkMin: STRIKE_NEAR_WALK_MIN }).then((p) => p.journeys),
       wide: () => planTrip(from, to, { ...when, results: 8 }).then((p) => p.journeys),
+      ...(viaStation
+        ? {
+            via: {
+              name: viaStation.name,
+              // From a station close by when there is one (the short walk), else from any within reach.
+              first: async () => {
+                const near = await planTrip(from, viaStation, { ...when, railOnly: true, maxWalkMin: STRIKE_WALK_MIN, maxStartWalkMin: STRIKE_NEAR_WALK_MIN, results: 3 }).catch(() => null);
+                return near?.journeys.length ? near.journeys : (await planTrip(from, viaStation, { ...when, railOnly: true, maxWalkMin: STRIKE_WALK_MIN, results: 3 })).journeys;
+              },
+              second: (at: string) => planTrip(viaStation, to, { at, railOnly: true, maxWalkMin: STRIKE_WALK_MIN, results: 3 }).then((p) => p.journeys),
+            },
+          }
+        : {}),
       tail: (station, at) => planTrip(station, to, { at, results: 3 }).then((p) => p.journeys),
     },
     neededMinutes,

@@ -59,9 +59,18 @@ export interface Pass {
   remind_days: number;
 }
 
+/** A train station the user likes to travel through (e.g. Bruxelles-Midi), used for strike-day plan B. */
+export interface PreferredStation {
+  name: string;
+  stop_id?: string;
+  lat: number;
+  lon: number;
+}
+
 export interface UserData {
   version: 1;
   places: SavedPlace[];
+  stations: PreferredStation[];
   routes: SavedRoute[];
   boards: SavedBoard[];
   passes: Pass[];
@@ -69,9 +78,9 @@ export interface UserData {
   updated_at: string;
 }
 
-export const EMPTY: Omit<UserData, "updated_at"> = { version: 1, places: [], routes: [], boards: [], passes: [], walk_min: 10 };
+export const EMPTY: Omit<UserData, "updated_at"> = { version: 1, places: [], stations: [], routes: [], boards: [], passes: [], walk_min: 10 };
 
-const LIMITS = { places: 8, routes: 16, boards: 10, passes: 5, text: 80 };
+const LIMITS = { places: 8, stations: 4, routes: 16, boards: 10, passes: 5, text: 80 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -154,6 +163,13 @@ export function sanitize(input: unknown): Omit<UserData, "updated_at"> {
     };
   });
 
+  // Preferred stations need a position (that is what the planner uses); others are dropped.
+  const stations = list(raw.stations, LIMITS.stations, "stations").flatMap((st): PreferredStation[] => {
+    const c = coords(st.lat, st.lon, "from") as { from_lat?: number; from_lon?: number };
+    if (c.from_lat === undefined || typeof st.name !== "string" || !st.name.trim()) return [];
+    return [{ name: text(st.name, "Station"), ...withStopIds({ stop_id: stopId(st.stop_id) }), lat: c.from_lat, lon: c.from_lon! }];
+  });
+
   const boards = list(raw.boards, LIMITS.boards, "boards").map((b): SavedBoard => {
     const operator = oneOf(b.operator, ["sncb", "stib", "delijn"] as const, undefined);
     return { id: id(b.id), stop: text(b.stop, "Stop"), ...withStopIds({ stop_id: stopId(b.stop_id) }), ...(operator ? { operator } : {}) };
@@ -173,7 +189,7 @@ export function sanitize(input: unknown): Omit<UserData, "updated_at"> {
   });
 
   const walk = Number(raw.walk_min);
-  return { version: 1, places, routes, boards, passes, walk_min: Number.isFinite(walk) ? Math.min(90, Math.max(0, Math.round(walk))) : 10 };
+  return { version: 1, places, stations, routes, boards, passes, walk_min: Number.isFinite(walk) ? Math.min(90, Math.max(0, Math.round(walk))) : 10 };
 }
 
 export async function loadUserData(kv: KVNamespace, key: string): Promise<UserData | null> {
