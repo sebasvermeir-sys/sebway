@@ -41,7 +41,11 @@
   // Spam guards per device: chat messages and transit lookups per minute.
   "ratelimits": [
     { "name": "CHAT_LIMIT", "namespace_id": "4801", "simple": { "limit": 6, "period": 60 } },
-    { "name": "API_LIMIT", "namespace_id": "4802", "simple": { "limit": 60, "period": 60 } }
+    { "name": "API_LIMIT", "namespace_id": "4802", "simple": { "limit": 60, "period": 60 } },
+    // Per network address (the device id is chosen by the sender, the address is not): everything, and
+    // requests that change something. Wide enough for a whole class on one school Wi-Fi.
+    { "name": "IP_LIMIT", "namespace_id": "4803", "simple": { "limit": 600, "period": 60 } },
+    { "name": "WRITE_LIMIT", "namespace_id": "4804", "simple": { "limit": 120, "period": 60 } }
   ]
 
   // Secrets (never in this file):

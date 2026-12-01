@@ -9,7 +9,7 @@
 // - files are saved one by one at install, so one failed download doesn't leave nothing saved;
 // - a page load always gets an answer: the network, else the saved app, else a small
 //   "can't connect" page with a Try Again button. Never nothing.
-const CACHE = "sebway-v61";
+const CACHE = "sebway-v62";
 const SHELL = ["/", "/styles.css", "/theme.js", "/app.js", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/apple-touch-icon.png", "/icons/icon-maskable-512.png"];
 /** A page load waits this long for the network before showing the saved app (slow Wi-Fi). */
 const NAV_TIMEOUT_MS = 3000;
@@ -63,7 +63,9 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const url = new URL(event.notification.data?.url || "/", self.location.origin).href;
+  // A notification only ever opens Sebway itself.
+  const target = new URL(event.notification.data?.url || "/", self.location.origin);
+  const url = target.origin === self.location.origin ? target.href : `${self.location.origin}/`;
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((wins) => {
       const open = wins.find((w) => new URL(w.url).origin === self.location.origin);

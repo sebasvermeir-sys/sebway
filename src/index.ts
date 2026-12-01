@@ -12,7 +12,8 @@ import { cleanTrip, LIVE_TAG, liveKey, startMessage, type LiveRecord } from "./l
 import { isValidSubscription, sendPush } from "./push";
 import { deviceKey, EMPTY, loadUserData, saveUserData, UserDataError } from "./userdata";
 import { ChatInputError, checkClaudeKey, parseChatInput, readClaudeKey, runChat } from "./chat";
-import { callTool, McpToolError } from "./mcp";
+import { callTool, McpToolError, publicMessage } from "./mcp";
+import { BadInput, boundedInt, boundedText, clientIp, clientKey, crossSiteWrite, readJson } from "./guard";
 
 // GET endpoints that map 1:1 onto an MCP tool. Query params are validated and converted here,
 // so the app only gets well-formed calls through.
@@ -21,6 +22,8 @@ interface Param {
   query: string;
   arg: string;
   kind?: Kind;
+  /** Largest value passed on (kind "int"). Default 50. */
+  max?: number;
   required?: boolean;
   /** Nested under this argument object, e.g. filter.line */
   group?: string;
@@ -62,7 +65,7 @@ const ROUTES: Record<string, Route> = {
       { query: "time", arg: "time" },
       { query: "date", arg: "date" },
       { query: "arrive_by", arg: "arrive_by", kind: "bool" },
-      { query: "results", arg: "results", kind: "int" },
+      { query: "results", arg: "results", kind: "int", max: 8 },
     ],
   },
   "/api/train": {
@@ -93,10 +96,19 @@ export default {
       if (url.pathname.startsWith("/media/")) return await serveMedia(req, env);
       if (url.pathname === "/api/health") return json({ ok: true });
 
+      // Changes must come from Sebway's own pages, never from another website in the visitor's browser.
+      const refused = crossSiteWrite(req, url.origin);
+      if (refused) return json({ error: { code: "FORBIDDEN", message: refused, retryable: false } }, 403);
+      // Limits per network address, on top of the per-device ones below: the device id is chosen by the
+      // sender, so on its own it stops nobody who changes it on every request.
+      const ip = clientIp(req);
+      if (!(await env.IP_LIMIT.limit({ key: ip })).success) return tooMany();
+      if (req.method !== "GET" && !(await env.WRITE_LIMIT.limit({ key: ip })).success) return tooMany();
+
       if (url.pathname === "/api/me") return await handleUserData(req, env);
       if (url.pathname === "/api/places") {
         const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
-        if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
+        if (!success) return tooMany();
         const q = url.searchParams.get("q")?.trim() ?? "";
         if (q.length < 3 || q.length > 120) throw new BadInput("?q must be 3–120 characters");
         const [lat, lon] = (url.searchParams.get("near") ?? "").split(",").map(Number);
@@ -105,7 +117,7 @@ export default {
       }
       if (url.pathname === "/api/trip") {
         const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
-        if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
+        if (!success) return tooMany();
         return json(await handleTrip(env, url.searchParams));
       }
       if (url.pathname === "/api/push/key") return json({ publicKey: env.VAPID_PUBLIC_KEY });
@@ -121,6 +133,8 @@ export default {
           return json({ error: { code: "CLAUDE_KEY_MISSING", message: "Add your Claude API key in Settings to use the chat.", retryable: false } }, 401);
         }
         if (url.pathname === "/api/claude-key/check") {
+          // Limited like the chat, so the Worker can't be used to try out lists of keys.
+          if (!(await env.CHAT_LIMIT.limit({ key: clientKey(req) })).success) return tooMany();
           await checkClaudeKey(apiKey);
           return json({ ok: true });
         }
@@ -131,7 +145,7 @@ export default {
       if (!route) return json({ error: { code: "NOT_FOUND", message: "Unknown endpoint" } }, 404);
       if (req.method !== "GET") return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use GET" } }, 405);
       const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
-      if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
+      if (!success) return tooMany();
       const data = await callTool<{ journeys?: Journey[] }>(env, route.tool, buildArgs(route, url.searchParams)).catch((err) => {
         // A stop search with no match is an empty answer, not an error (typing "Atomium" asks this too).
         if (route.tool === "find_stop" && err instanceof McpToolError && (err.code === "STOP_NOT_FOUND" || err.code === "NO_RESULTS")) return { stops: [] } as { journeys?: Journey[] };
@@ -140,7 +154,7 @@ export default {
       if (route.analyze && data.journeys) {
         // ?walk= minutes from the user's door to the first stop (train trips; door-to-door has its own).
         const walk = url.searchParams.get("walk");
-        const walkMin = walk === null ? null : clampInt(walk, 0, 90);
+        const walkMin = walk === null ? null : boundedInt(walk, "walk", 0, 90);
         const analyzed = analyzeJourneys(data.journeys, walkMin);
         // ?disruptions=0 skips the station-by-station disruption check (used by quick background refreshes).
         if (url.searchParams.get("disruptions") === "0") return json({ ...data, journeys: analyzed });
@@ -158,6 +172,17 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
+/** Largest trip the app may send (a slimmed journey is a few KB). */
+const TRIP_BYTES = 30_000;
+
+function tripFrom(input: unknown): Journey {
+  try {
+    return cleanTrip(input);
+  } catch (err) {
+    throw new BadInput(`Not a valid trip (${err instanceof Error ? err.message : "unreadable"})`);
+  }
+}
+
 /**
  * PUT /api/live-journey: start (or update) the lock-screen updates for this device's journey.
  * DELETE: stop them. Needs notifications turned on. The first PUT sends a "journey started" card.
@@ -167,7 +192,7 @@ async function handleLiveJourney(req: Request, env: Env): Promise<Response> {
   if (!key) throw new BadInput("Missing or invalid X-Device-Id");
   const deviceId = key.slice("device:".length);
   const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
-  if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
+  if (!success) return tooMany();
   if (req.method === "DELETE") {
     await env.DATA.delete(liveKey(deviceId));
     return json({ ok: true });
@@ -175,17 +200,9 @@ async function handleLiveJourney(req: Request, env: Env): Promise<Response> {
   if (req.method !== "PUT") return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use PUT or DELETE" } }, 405);
   const push = await env.DATA.get<PushRecord>(pushKey(deviceId), "json");
   if (!push) return json({ error: { code: "PUSH_OFF", message: "Turn on notifications in Settings to get lock-screen updates.", retryable: false } }, 409);
-  const raw = await req.text();
-  if (raw.length > 30_000) throw new BadInput("Trip too large");
-  let body: { trip?: unknown; dest?: unknown };
-  let trip;
-  try {
-    body = JSON.parse(raw);
-    trip = cleanTrip(body.trip);
-  } catch (err) {
-    throw new BadInput(`Not a valid trip (${err instanceof Error ? err.message : "bad JSON"})`);
-  }
-  const dest = typeof body.dest === "string" && body.dest.trim() ? body.dest.trim().slice(0, 80) : trip.legs[trip.legs.length - 1].to.name;
+  const body = (await readJson(req, TRIP_BYTES)) as { trip?: unknown; dest?: unknown } | null;
+  const trip = tripFrom(body?.trip);
+  const dest = typeof body?.dest === "string" && body.dest.trim() ? body.dest.trim().slice(0, 80) : trip.legs[trip.legs.length - 1].to.name;
   const now = Date.now();
   const existing = await env.DATA.get<LiveRecord>(liveKey(deviceId), "json");
   // Same journey again (fresh times from the app): keep what was already sent.
@@ -208,15 +225,8 @@ async function handleLiveJourney(req: Request, env: Env): Promise<Response> {
 async function handleLiveTrains(req: Request, env: Env): Promise<Response> {
   if (req.method !== "POST") return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use POST" } }, 405);
   const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
-  if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
-  const raw = await req.text();
-  if (raw.length > 30_000) throw new BadInput("Trip too large");
-  let trip;
-  try {
-    trip = cleanTrip((JSON.parse(raw) as { trip?: unknown }).trip);
-  } catch (err) {
-    throw new BadInput(`Not a valid trip (${err instanceof Error ? err.message : "bad JSON"})`);
-  }
+  if (!success) return tooMany();
+  const trip = tripFrom(((await readJson(req, TRIP_BYTES)) as { trip?: unknown } | null)?.trip);
   const fresh = analyzeJourneys([await refreshTrainLegs(trip, liveTrain(env), Date.now())])[0];
   return json({
     legs: fresh.legs.map((l) => ({ departure: l.departure, arrival: l.arrival, cancelled: l.cancelled, transfer_before: l.transfer_before })),
@@ -249,7 +259,7 @@ function newToken(): string {
 
 async function handleShare(req: Request, env: Env, path: string): Promise<Response> {
   const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
-  if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
+  if (!success) return tooMany();
 
   // GET /api/share/<token>: the shared trip, with the freshest times we have.
   if (path !== "/api/share") {
@@ -273,17 +283,9 @@ async function handleShare(req: Request, env: Env, path: string): Promise<Respon
     return json({ ok: true });
   }
   if (req.method !== "PUT") return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use PUT or DELETE" } }, 405);
-  const raw = await req.text();
-  if (raw.length > 30_000) throw new BadInput("Trip too large");
-  let body: { trip?: unknown; dest?: unknown };
-  let trip: Journey;
-  try {
-    body = JSON.parse(raw);
-    trip = cleanTrip(body.trip);
-  } catch (err) {
-    throw new BadInput(`Not a valid trip (${err instanceof Error ? err.message : "bad JSON"})`);
-  }
-  const dest = typeof body.dest === "string" && body.dest.trim() ? body.dest.trim().slice(0, 80) : trip.legs[trip.legs.length - 1].to.name;
+  const body = (await readJson(req, TRIP_BYTES)) as { trip?: unknown; dest?: unknown } | null;
+  const trip = tripFrom(body?.trip);
+  const dest = typeof body?.dest === "string" && body.dest.trim() ? body.dest.trim().slice(0, 80) : trip.legs[trip.legs.length - 1].to.name;
   // Same link while you keep sharing (fresh times update it); a new one after you stopped.
   const token = existing && (await env.DATA.get(shareKey(existing))) ? existing : newToken();
   const now = Date.now();
@@ -301,7 +303,7 @@ async function handlePush(req: Request, env: Env, path: string): Promise<Respons
   if (!key) throw new BadInput("Missing or invalid X-Device-Id");
   const deviceId = key.slice("device:".length);
   const { success } = await env.CHAT_LIMIT.limit({ key: clientKey(req) });
-  if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
+  if (!success) return tooMany();
 
   if (path === "/api/push/subscription") {
     if (req.method === "DELETE") {
@@ -309,12 +311,7 @@ async function handlePush(req: Request, env: Env, path: string): Promise<Respons
       return json({ ok: true });
     }
     if (req.method !== "PUT") return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use PUT or DELETE" } }, 405);
-    let body: unknown;
-    try {
-      body = await req.json();
-    } catch {
-      throw new BadInput("Body must be JSON");
-    }
+    const body = await readJson(req, 4_000);
     const subscription = (body as { subscription?: unknown })?.subscription;
     if (!isValidSubscription(subscription)) throw new BadInput("Not a valid push subscription");
     const existing = await env.DATA.get<PushRecord>(pushKey(deviceId), "json");
@@ -349,20 +346,15 @@ async function handleChat(req: Request, env: Env, apiKey: string): Promise<Respo
   if (!success) {
     return json({ error: { code: "RATE_LIMITED", message: "Too many messages. Wait a minute and try again.", retryable: true } }, 429);
   }
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    throw new ChatInputError("Body must be JSON");
-  }
-  return json(await runChat(env, apiKey, parseChatInput(body)));
+  // Up to 20 messages of 2,000 characters (parseChatInput checks each one).
+  return json(await runChat(env, apiKey, parseChatInput(await readJson(req, 256_000))));
 }
 
 async function handleUserData(req: Request, env: Env): Promise<Response> {
   const key = deviceKey(req);
   if (!key) throw new BadInput("Missing or invalid X-Device-Id");
   const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
-  if (!success) return json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
+  if (!success) return tooMany();
 
   if (req.method === "GET") return json((await loadUserData(env.DATA, key)) ?? { ...EMPTY, updated_at: null });
   if (req.method === "DELETE") {
@@ -379,31 +371,18 @@ async function handleUserData(req: Request, env: Env): Promise<Response> {
     return json({ ok: true, deleted: true });
   }
   if (req.method === "PUT") {
-    if (Number(req.headers.get("Content-Length") ?? 0) > 32_000) throw new BadInput("Too much data");
-    let body: unknown;
-    try {
-      body = await req.json();
-    } catch {
-      throw new BadInput("Body must be JSON");
-    }
-    return json(await saveUserData(env.DATA, key, body));
+    return json(await saveUserData(env.DATA, key, await readJson(req, 32_000)));
   }
   return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use GET, PUT or DELETE" } }, 405);
 }
 
-/** One rate-limit bucket per device (sent by the app), falling back to the IP address. */
-function clientKey(req: Request): string {
-  return req.headers.get("X-Device-Id") || req.headers.get("CF-Connecting-IP") || "anon";
-}
-
-class BadInput extends Error {}
 
 /** Videos with byte-range support: iPhone Safari only plays video that it can load in pieces (206). */
 async function serveMedia(req: Request, env: Env): Promise<Response> {
   const res = await env.ASSETS.fetch(new Request(new URL(req.url).toString()));
   if (!res.ok) return res;
   const type = res.headers.get("Content-Type") ?? "video/mp4";
-  const base = { "Content-Type": type, "Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400" };
+  const base = { "Content-Type": type, "Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff" };
   const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.get("Range") ?? "");
   const body = await res.arrayBuffer();
   const total = body.byteLength;
@@ -425,9 +404,10 @@ const inBelgiumArea = (lat: number, lon: number) => lat > 49 && lat < 52 && lon 
 async function resolvePlace(env: Env, q: URLSearchParams, side: "from" | "to"): Promise<Place> {
   const name = q.get(side)?.trim();
   if (!name) throw new BadInput(`Missing ?${side}=`);
+  boundedText(name, side);
   const lat = Number(q.get(`${side}_lat`));
   const lon = Number(q.get(`${side}_lon`));
-  if (Number.isFinite(lat) && Number.isFinite(lon) && inBelgiumArea(lat, lon)) return { lat, lon, name: q.get(`${side}_name`) ?? name };
+  if (Number.isFinite(lat) && Number.isFinite(lon) && inBelgiumArea(lat, lon)) return { lat, lon, name: (q.get(`${side}_name`) ?? name).slice(0, 120) };
   const { stops } = await callTool<{ stops: Stop[] }>(env, "find_stop", { query: name }).catch((err) => {
     if (err instanceof McpToolError && (err.code === "STOP_NOT_FOUND" || err.code === "NO_RESULTS")) return { stops: [] as Stop[] };
     throw err;
@@ -480,12 +460,6 @@ async function handleTrip(env: Env, q: URLSearchParams) {
   return { ...plan, avoid, journeys, route_disruptions };
 }
 
-function clampInt(raw: string, min: number, max: number): number {
-  const n = Number.parseInt(raw, 10);
-  if (Number.isNaN(n)) throw new BadInput("Expected a number");
-  return Math.min(max, Math.max(min, n));
-}
-
 function buildArgs(route: Route, q: URLSearchParams): Record<string, unknown> {
   const args: Record<string, unknown> = {};
   for (const p of route.params) {
@@ -494,10 +468,9 @@ function buildArgs(route: Route, q: URLSearchParams): Record<string, unknown> {
       if (p.required) throw new BadInput(`Missing ?${p.query}=`);
       continue;
     }
-    let value: unknown = raw;
+    let value: unknown = boundedText(raw, p.query);
     if (p.kind === "int") {
-      value = Number.parseInt(raw, 10);
-      if (Number.isNaN(value)) throw new BadInput(`?${p.query} must be a number`);
+      value = boundedInt(raw, p.query, 1, p.max ?? 50);
     } else if (p.kind === "bool") {
       value = raw === "true" || raw === "1";
     }
@@ -518,7 +491,11 @@ export const API_HEADERS = {
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
   "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+  // Other websites can't load API answers into their pages.
+  "Cross-Origin-Resource-Policy": "same-origin",
 };
+
+const tooMany = () => json({ error: { code: "RATE_LIMITED", message: "Too many requests. Wait a minute.", retryable: true } }, 429);
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: API_HEADERS });
@@ -530,8 +507,10 @@ function errorResponse(err: unknown): Response {
   }
   if (err instanceof McpToolError) {
     const status = err.code.startsWith("UPSTREAM") ? 502 : err.code === "STOP_NOT_FOUND" || err.code === "NO_RESULTS" ? 404 : 400;
+    // Details of what failed behind the scenes go to the server log, not to the browser.
+    if (publicMessage(err) !== err.message) console.error(`transit: ${err.code} ${err.message}`);
     return json(
-      { error: { code: err.code, message: err.message, retryable: err.retryable, candidates: err.candidates } },
+      { error: { code: err.code, message: publicMessage(err), retryable: err.retryable, candidates: err.candidates } },
       status,
     );
   }

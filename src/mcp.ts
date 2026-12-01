@@ -14,6 +14,16 @@ export class McpToolError extends Error {
   }
 }
 
+/**
+ * What the app and the chat may be told. How the transit service failed (addresses, tokens, raw errors)
+ * stays in the server log; messages meant for people ("Which Antwerpen?") pass unchanged.
+ */
+export function publicMessage(err: McpToolError): string {
+  if (err.code.startsWith("UPSTREAM")) return "Live transit data is not available right now. Try again in a minute.";
+  if (err.message.startsWith("MCP error")) return "The transit service didn't accept this request.";
+  return err.message;
+}
+
 export interface ToolResult {
   isError?: boolean;
   content?: { type: string; text?: string }[];

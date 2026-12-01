@@ -1,13 +1,14 @@
 // Chat: Claude answers commuter questions by calling the transit tools.
 // Every time, delay and platform in a reply must come from a tool result (see SYSTEM_PROMPT).
 import Anthropic from "@anthropic-ai/sdk";
-import { callTool, callToolRaw, McpToolError, textOf, type ToolResult } from "./mcp";
+import { callTool, callToolRaw, McpToolError, publicMessage, textOf, type ToolResult } from "./mcp";
+import { boundedArgs } from "./guard";
 import { analyzeJourneys, neededMinutes } from "./alerts";
 import { HAIKU, pickModel, SONNET } from "./model-router";
 import { attachRouteDisruptions } from "./route-disruptions";
 import type { Disruption, Journey, Meta, Stop } from "./types";
 import { LOCAL_TOOLS, TRANSIT_TOOL_NAMES, TRANSIT_TOOLS } from "./tools";
-import { planTrip, TransitousError, type Place } from "./transitous";
+import { planTrip, type Place } from "./transitous";
 import { hasLongWalk, improveTrips, preferRides, saferStarts, SHORT_WALK_MIN, type TrainStatus } from "./trip-fixes";
 
 const MAX_TOOL_ROUNDS = 6;
@@ -174,7 +175,8 @@ async function runTool(
   tu: Anthropic.Beta.BetaToolUseBlock,
   sources: ChatSource[],
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
-  const input = (tu.input ?? {}) as Record<string, unknown>;
+  // The model chooses these values: keep them small before they go anywhere.
+  const input = boundedArgs((tu.input ?? {}) as Record<string, unknown>);
   if (!TRANSIT_TOOL_NAMES.has(tu.name)) {
     return { type: "tool_result", tool_use_id: tu.id, is_error: true, content: `Unknown tool ${tu.name}` };
   }
@@ -207,7 +209,7 @@ async function runTool(
     return { type: "tool_result", tool_use_id: tu.id, is_error: result.isError ?? false, content: text };
   } catch (err) {
     sources.push({ tool: tu.name, input, ok: false });
-    const message = err instanceof McpToolError ? err.message : "Transit service error";
+    const message = err instanceof McpToolError ? publicMessage(err) : "Transit service error";
     return { type: "tool_result", tool_use_id: tu.id, is_error: true, content: `Data not available: ${message}` };
   }
 }
@@ -219,15 +221,14 @@ async function doorToDoorTool(env: Env, input: Record<string, unknown>): Promise
     if (!stops.length) throw new McpToolError("STOP_NOT_FOUND", `No stop found for "${String(name)}"`, false);
     return { lat: stops[0].lat, lon: stops[0].lon, name: stops[0].name };
   };
+  // Only well-formed times and dates reach the planner.
+  const time = typeof input.time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(input.time) ? input.time : undefined;
+  const date = typeof input.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(input.date) ? input.date : undefined;
   try {
     const [from, to] = await Promise.all([place(input.from), place(input.to)]);
-    const planned = await planTrip(from, to, {
-      time: typeof input.time === "string" ? input.time : undefined,
-      date: typeof input.date === "string" ? input.date : undefined,
-      arriveBy: input.arrive_by === true,
-    });
+    const planned = await planTrip(from, to, { time, date, arriveBy: input.arrive_by === true });
     if (planned.journeys.some(hasLongWalk)) {
-      const fewerWalks = await planTrip(from, to, { time: typeof input.time === "string" ? input.time : undefined, date: typeof input.date === "string" ? input.date : undefined, arriveBy: input.arrive_by === true, maxWalkMin: SHORT_WALK_MIN }).catch(() => null);
+      const fewerWalks = await planTrip(from, to, { time, date, arriveBy: input.arrive_by === true, maxWalkMin: SHORT_WALK_MIN }).catch(() => null);
       if (fewerWalks) planned.journeys = preferRides(planned.journeys, fewerWalks.journeys);
     }
     const improved = await improveTrips(planned.journeys, (id, date) => callTool<TrainStatus>(env, "train_status", { train_id: id, date }));
@@ -259,7 +260,7 @@ async function doorToDoorTool(env: Env, input: Record<string, unknown>): Promise
       : `No door-to-door connection found from ${from.name} to ${to.name} for that time.`;
     return { content: [{ type: "text", text }], structuredContent: { meta: plan.meta, journeys: plan.journeys } };
   } catch (err) {
-    const message = err instanceof McpToolError || err instanceof TransitousError ? err.message : "Route planner error";
+    const message = err instanceof McpToolError ? publicMessage(err) : "Route planner error";
     return { isError: true, content: [{ type: "text", text: `Data not available: ${message}` }] };
   }
 }

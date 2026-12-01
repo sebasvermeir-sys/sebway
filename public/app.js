@@ -38,19 +38,22 @@ const store = {
   },
 };
 
-// Moved from the old workers.dev address: the "Move to sebway.app" button passes this phone's
-// device id (and name, theme, tutorial seen) in the #fragment, which never reaches a server. With the
-// same device id, saved places, routes, boards and passes reload from the server. The Claude key is
-// never moved: it has to be pasted again.
+// Moved from the old workers.dev address: the "Move to sebway.app" button passes that phone's old
+// device id (and name, theme, tutorial seen) in the #fragment, which never reaches a server. The saved
+// places, routes, boards and passes are COPIED to this phone's own new device id (importMovedData);
+// the id from the link is never adopted. A device id is the key to someone's saved data, so a link
+// must not be able to set it: otherwise anyone could send a link with an id they know and read what
+// you save afterwards. The Claude key is never moved: it has to be pasted again.
+let moveFromId = null;
 const movedIn = (() => {
   const m = /^#move=([A-Za-z0-9_-]{10,2000})$/.exec(location.hash);
   if (!m) return false;
   try {
     const data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(m[1].replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))));
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(data.d ?? "")) {
-      store.set("deviceId", data.d.toLowerCase());
-      store.remove("userData"); // reload saved places/routes from the server for this device
-    }
+    // Only onto a phone with nothing saved yet: a link never replaces what is already here.
+    const saved = store.get("userData");
+    const empty = !saved || !["places", "routes", "boards", "passes"].some((k) => saved[k]?.length);
+    if (empty && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(data.d ?? "")) moveFromId = data.d.toLowerCase();
     if (typeof data.n === "string" && data.n.trim()) store.set("userName", data.n.trim().slice(0, 30));
     if (data.t === "light" || data.t === "dark") {
       store.set("theme", data.t);
@@ -79,6 +82,23 @@ function saveUserData() {
       // Offline or rate-limited: the local copy is the source of truth; next save retries.
     });
   }, 800);
+}
+
+/** Copy the saved data of the old address's device id to this phone's own id, then remove the old copy. */
+async function importMovedData(oldId) {
+  try {
+    const res = await fetch("/api/me", { headers: { "X-Device-Id": oldId } });
+    const remote = await res.json();
+    if (!res.ok || !remote.updated_at) return;
+    const { version, places, routes, boards, passes, walk_min } = { ...EMPTY_DATA, ...remote };
+    // Saved under this phone's own id (the server checks and cleans it again).
+    userData = { ...EMPTY_DATA, ...(await api("/api/me", { method: "PUT", body: { version, places, routes, boards, passes, walk_min } })) };
+    store.set("userData", userData);
+    renderHome();
+    fetch("/api/me", { method: "DELETE", headers: { "X-Device-Id": oldId } }).catch(() => {});
+  } catch {
+    // Nothing copied: the phone simply starts empty.
+  }
 }
 
 /** First run on this device (or after clearing storage): pick up what the server has. */
@@ -785,7 +805,7 @@ function strikeBanner(data, mode) {
   if (!hit.length) return "";
   const ops = [...new Set(hit.flatMap((j) => j.strike.operators))];
   const all = hit.length === data.journeys.length;
-  const what = all ? `All these trips use ${opNames(ops)}` : `${hit.length} of ${data.journeys.length} trips use ${opNames(ops)} (shown last)`;
+  const what = esc(all ? `All these trips use ${opNames(ops)}` : `${hit.length} of ${data.journeys.length} trips use ${opNames(ops)} (shown last)`);
   const action = ops.includes("sncb")
     ? `<div class="choices"><button type="button" class="btn small btn-avoid" data-strike-avoid>${mode === "train" ? "Plan Without Trains" : "Avoid Trains"}</button></div>`
     : "";
@@ -1196,7 +1216,7 @@ function disruptionHtml(d) {
         <div class="disruption-title">${esc(headline)}</div>
       </summary>
       ${body ? `<p>${esc(body)}</p>` : ""}
-      ${d.url ? `<p><a href="${esc(d.url)}" target="_blank" rel="noopener">Official source</a></p>` : ""}
+      ${/^https?:\/\//i.test(d.url ?? "") ? `<p><a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">Official source</a></p>` : ""}
     </details>`;
 }
 
@@ -3764,7 +3784,7 @@ if ("serviceWorker" in navigator) {
 // delete the Home Screen icon and set everything up again.
 
 /** Must match CACHE ("sebway-vNN") in public/sw.js; a unit test checks they're the same. */
-const APP_VERSION = 61;
+const APP_VERSION = 62;
 let updateChecked = 0;
 
 async function latestVersion() {
@@ -3838,7 +3858,8 @@ document.addEventListener("visibilitychange", () => {
 // ---------- Start ----------
 
 applyMode(form.mode);
-loadUserDataFromServer();
+if (moveFromId) importMovedData(moveFromId);
+else loadUserDataFromServer();
 // Notifications open the app at ?view=…
 // ---------- First-time tutorial ----------
 // Swipe through a few cards on first launch (or from Settings). Skip closes it at any time.

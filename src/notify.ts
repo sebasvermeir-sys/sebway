@@ -19,6 +19,8 @@ export interface PushRecord {
 
 export const pushKey = (deviceId: string) => `push:${deviceId}`;
 const SENT_KEEP_MS = 7 * 86_400_000;
+/** Station lookups per 5-minute run. Each is shared by every device with that station; ~130 saved routes' worth. */
+const MAX_LOOKUPS_PER_RUN = 250;
 const PASS_OP_NAME: Record<string, string> = { sncb: "SNCB", stib: "STIB", delijn: "De Lijn", tec: "TEC" };
 
 const headline = (d: Disruption) => (d.operator === "stib" ? d.description : d.title);
@@ -59,6 +61,8 @@ async function checkDevice(env: Env, deviceId: string, cache: Map<string, Promis
     for (const q of routeQueries(route)) {
       const cacheKey = JSON.stringify(q);
       if (!cache.has(cacheKey)) {
+        // A ceiling on new lookups per run, however many devices and stations are registered.
+        if (cache.size >= MAX_LOOKUPS_PER_RUN) continue;
         cache.set(
           cacheKey,
           callTool<DisruptionsResult>(env, "disruptions", { ...q, limit: 10 })
