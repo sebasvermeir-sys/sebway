@@ -531,6 +531,8 @@ function errorResponse(err: unknown): Response {
     console.error(`Claude API error ${err.status}: ${err.message}`);
     return json({ error: { code: "CHAT_UNAVAILABLE", message: "Chat is not available right now. Try again.", retryable: true } }, 502);
   }
+  // Storage refuses more than one write per second to the same record: that's "slow down", not a crash.
+  if (err instanceof Error && /\b429\b|too many requests/i.test(err.message)) return tooMany();
   console.error(err);
   return json({ error: { code: "INTERNAL", message: "Something went wrong", retryable: true } }, 500);
 }
