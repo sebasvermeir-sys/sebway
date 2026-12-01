@@ -3863,8 +3863,24 @@ if ("serviceWorker" in navigator) {
 // delete the Home Screen icon and set everything up again.
 
 /** Must match CACHE ("sebway-vNN") in public/sw.js; a unit test checks they're the same. */
-const APP_VERSION = 66;
+const APP_VERSION = 67;
 let updateChecked = 0;
+
+// A new version took over while the app sat in the background (an iPhone keeps a Home Screen app alive
+// for days without reloading it): load it at the moment the app comes back on screen. Never reload a page
+// that is in the background: the iPhone freezes it halfway, which leaves a blank page.
+if ("serviceWorker" in navigator) {
+  let hadHelper = Boolean(navigator.serviceWorker.controller);
+  let newerWaiting = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    // The first helper on this phone (new install, or after Repair App) is not an update.
+    if (!hadHelper) hadHelper = true;
+    else if (document.visibilityState === "hidden") newerWaiting = true;
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && newerWaiting) location.reload();
+  });
+}
 
 /** A newer version exists, but its number couldn't be read. */
 const NEWER_UNKNOWN = 1e9;

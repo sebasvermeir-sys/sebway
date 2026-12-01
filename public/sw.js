@@ -9,7 +9,7 @@
 // - files are saved one by one at install, so one failed download doesn't leave nothing saved;
 // - a page load always gets an answer: the network, else the saved app, else a small
 //   "can't connect" page with a Try Again button. Never nothing.
-const CACHE = "sebway-v66";
+const CACHE = "sebway-v67";
 const SHELL = ["/", "/styles.css", "/theme.js", "/app.js", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/apple-touch-icon.png", "/icons/icon-maskable-512.png"];
 /** A page load waits this long for the network before showing the saved app (slow Wi-Fi). */
 const NAV_TIMEOUT_MS = 3000;
@@ -39,15 +39,7 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-      // A new version just took over. An iPhone keeps the Home Screen app alive for days without
-      // reloading it, so an app waiting in the background is reloaded now: next time it's opened, it is
-      // the new version. One that is on screen is left alone (it shows the "new version" banner).
-      .then(() => self.clients.matchAll({ type: "window" }))
-      .then((windows) => {
-        // Not waited for: the reload itself needs this helper to have finished starting.
-        for (const w of windows) if (w.visibilityState === "hidden") w.navigate(w.url).catch(() => {});
-      }),
+      .then(() => self.clients.claim()),
   );
 });
 
