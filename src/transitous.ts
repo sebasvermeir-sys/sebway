@@ -6,7 +6,7 @@
 // Usage rules we follow (transitous.org/api): non-commercial, light use (results cached 30 s, never
 // called from the background checks), a User-Agent that names the app and how to reach it, and a
 // visible link to https://transitous.org/sources/ in the app.
-import type { Journey, Leg, Meta, Mode, Operator, Stop, TimeWithPlatform } from "./types";
+import type { Departure, Journey, Leg, Meta, Mode, Operator, Stop, TimeWithPlatform } from "./types";
 
 const API = "https://api.transitous.org/api/v1/plan";
 export const USER_AGENT = "Sebway/1.0 (+https://sebway.app; +https://github.com/sebasvermeir-sys/sebway; non-commercial school project)";
@@ -388,4 +388,89 @@ export async function findPlaces(text: string, near?: { lat: number; lon: number
   const first = await ask(text);
   if (first.length || !text.includes(",")) return first;
   return ask(text.split(",")[0]);
+}
+
+// ---------- SNCB station boards (backup when iRail is unreachable) ----------
+
+const STOPTIMES_API = "https://api.transitous.org/api/v1/stoptimes";
+
+/** "BE.NMBS.008833001" → "be-sncb_S8833001" (Transitous's id for the whole station). Null for other ids. */
+export function sncbTransitousId(id: string): string | null {
+  const m = /^BE\.NMBS\.0*(\d{7})$/i.exec(id.trim());
+  return m ? `be-sncb_S${m[1]}` : null;
+}
+
+interface MotisStopTime {
+  place: MotisPlace & { parentId?: string };
+  mode: string;
+  realTime?: boolean;
+  headsign?: string;
+  tripFrom?: { name?: string };
+  agencyName?: string;
+  routeShortName?: string;
+  displayName?: string;
+  tripShortName?: string;
+  cancelled?: boolean;
+  tripCancelled?: boolean;
+}
+
+/** Fetch one station board from Transitous (cached 30 s, like trips). */
+export async function stopTimes(
+  stationId: string,
+  opts: { arrivals?: boolean; at?: string; n?: number } = {},
+): Promise<{ place: MotisPlace | null; items: MotisStopTime[] }> {
+  const params = new URLSearchParams({ stopId: stationId, n: String(opts.n ?? 20), language: "en" });
+  if (opts.arrivals) params.set("arriveBy", "true");
+  if (opts.at) params.set("time", opts.at);
+  const url = `${STOPTIMES_API}?${params}`;
+  const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+  const key = new Request(url);
+  const hit = cache ? await cache.match(key) : undefined;
+  let body: string;
+  if (hit) body = await hit.text();
+  else {
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+    } catch (err) {
+      throw new TransitousError(`Station board unreachable (${String(err)})`);
+    }
+    if (!res.ok) throw new TransitousError(`Station board HTTP ${res.status}`);
+    body = await res.text();
+    if (cache) await cache.put(key, new Response(body, { headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${CACHE_SECONDS}` } }));
+  }
+  const data = JSON.parse(body) as { stopTimes?: MotisStopTime[]; place?: MotisPlace };
+  const items = data.stopTimes ?? [];
+  return { place: data.place ?? items[0]?.place ?? null, items };
+}
+
+/** Transitous stop times → the MCP's board items (SNCB only, sorted by shown time). Pure, unit-tested. */
+export function toBoard(items: MotisStopTime[], arrivals: boolean): Departure[] {
+  const out: Departure[] = [];
+  for (const t of items) {
+    const operator = operatorOf(t.agencyName);
+    if (operator !== "sncb") continue;
+    const mode = MODE[t.mode] ?? "train";
+    const leg = { routeShortName: t.routeShortName, displayName: t.displayName } as MotisLeg;
+    const line = lineLabel(leg, mode);
+    const number = t.tripShortName?.replace(/^0+/, "");
+    const p = t.place;
+    const when = arrivals ? time(p.arrival, p.scheduledArrival, Boolean(t.realTime)) : time(p.departure, p.scheduledDeparture, Boolean(t.realTime));
+    out.push({
+      operator,
+      mode,
+      line,
+      direction: tidyName(arrivals ? t.tripFrom?.name : t.headsign),
+      scheduled: when.scheduled,
+      expected: when.expected,
+      delay_min: when.delay_min,
+      realtime: when.realtime,
+      platform: when.platform,
+      cancelled: Boolean(t.cancelled || t.tripCancelled),
+      vehicle_id: line && number && number !== line ? `${line} ${number}` : number || line,
+      arrival_at_to: null,
+    });
+  }
+  const shown = (d: Departure) => Date.parse(d.expected ?? d.scheduled ?? "");
+  return out.sort((a, b) => shown(a) - shown(b));
 }

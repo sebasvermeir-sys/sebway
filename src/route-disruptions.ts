@@ -10,6 +10,10 @@ export interface RouteDisruptions {
   items: Disruption[];
   /** Station names that were checked. */
   checked: string[];
+  /** Stations whose lookup failed (data source down): not known to be clear. */
+  unchecked: string[];
+  /** False when the national SNCB strike check failed. */
+  strikes_checked: boolean;
   meta: Meta | null;
 }
 
@@ -55,15 +59,20 @@ export async function attachRouteDisruptions<T extends Journey & { analysis?: ob
   const lookups = [...unique.entries()].map(async ([key, q]) => {
     try {
       const r = await callTool<DisruptionsResult>(env, "disruptions", { ...q, limit: 10 });
-      return { key, list: r.disruptions, meta: r.meta };
+      return { key, list: r.disruptions, meta: r.meta, ok: true };
     } catch {
-      return { key, list: [] as Disruption[], meta: null };
+      return { key, list: [] as Disruption[], meta: null, ok: false };
     }
   });
+  // A failed lookup is reported as not checked, never as "no disruptions" (iRail outages hid strikes).
+  let nationalOk = true;
   const national = hasTrain
     ? callTool<DisruptionsResult>(env, "disruptions", { type: "incident", limit: 30 })
         .then((r) => r.disruptions.filter(isNationalStrike))
-        .catch(() => [] as Disruption[])
+        .catch(() => {
+          nationalOk = false;
+          return [] as Disruption[];
+        })
     : Promise.resolve([] as Disruption[]);
 
   // STIB posts network-wide notices (strikes) without a station: check them when a trip uses STIB.
@@ -115,7 +124,9 @@ export async function attachRouteDisruptions<T extends Journey & { analysis?: ob
     journeys: withStrikes,
     route_disruptions: {
       items,
-      checked: [...unique.values()].map((q) => q.station),
+      checked: results.filter((r) => r.ok).map((r) => unique.get(r.key)!.station),
+      unchecked: results.filter((r) => !r.ok).map((r) => unique.get(r.key)!.station),
+      strikes_checked: nationalOk,
       meta: results.find((r) => r.meta)?.meta ?? null,
     },
   };

@@ -13,6 +13,7 @@ import { hasUsableKey, isValidSubscription, sendPush } from "./push";
 import { deviceKey, EMPTY, loadUserData, saveUserData, UserDataError } from "./userdata";
 import { ChatInputError, checkClaudeKey, parseChatInput, readClaudeKey, runChat } from "./chat";
 import { callTool, McpToolError, publicMessage } from "./mcp";
+import { isUpstreamFailure, sncbBoard, sncbJourneys } from "./sncb-fallback";
 import { BadInput, boundedInt, boundedText, clientIp, clientKey, crossSiteWrite, readJson } from "./guard";
 
 // GET endpoints that map 1:1 onto an MCP tool. Query params are validated and converted here,
@@ -146,9 +147,18 @@ export default {
       if (req.method !== "GET") return json({ error: { code: "METHOD_NOT_ALLOWED", message: "Use GET" } }, 405);
       const { success } = await env.API_LIMIT.limit({ key: clientKey(req) });
       if (!success) return tooMany();
-      const data = await callTool<{ journeys?: Journey[] }>(env, route.tool, buildArgs(route, url.searchParams)).catch((err) => {
+      const args = buildArgs(route, url.searchParams);
+      const data = await callTool<{ journeys?: Journey[] }>(env, route.tool, args).catch(async (err) => {
         // A stop search with no match is an empty answer, not an error (typing "Atomium" asks this too).
         if (route.tool === "find_stop" && err instanceof McpToolError && (err.code === "STOP_NOT_FOUND" || err.code === "NO_RESULTS")) return { stops: [] } as { journeys?: Journey[] };
+        // iRail refused or failed: SNCB boards and train searches come from Transitous instead.
+        if (isUpstreamFailure(err)) {
+          const backup = await sncbBackup(env, route.tool, args).catch((e) => {
+            console.warn(`sncb backup: ${String(e)}`);
+            return null;
+          });
+          if (backup) return backup as { journeys?: Journey[] };
+        }
         throw err;
       });
       if (route.analyze && data.journeys) {
@@ -594,4 +604,14 @@ function errorResponse(err: unknown): Response {
   if (err instanceof Error && /\b429\b|too many requests/i.test(err.message)) return tooMany();
   console.error(err);
   return json({ error: { code: "INTERNAL", message: "Something went wrong", retryable: true } }, 500);
+}
+
+/** The Transitous backup for the SNCB endpoints that have one (null for the others). */
+async function sncbBackup(env: Env, tool: string, args: Record<string, unknown>) {
+  if (tool === "departures" || tool === "arrivals") return sncbBoard(env, tool, args);
+  if (tool === "plan_journey") {
+    const plan = await sncbJourneys(env, args);
+    return plan ? { ...plan, journeys: fastTripsOnly(plan.journeys) } : null;
+  }
+  return null;
 }

@@ -139,7 +139,9 @@ const sourceName = (s) => String(s ?? "").split(",").map((p) => SOURCE_NAMES[p] 
 function sourceLine(meta) {
   if (!meta) return "";
   const stale = meta.stale ? ` · <span class="stale">may be outdated</span>` : "";
-  return `<p class="source">Data: ${esc(sourceName(meta.source))} · ${hhmm(meta.fetched_at)}${stale}</p>`;
+  // Backup data (SNCB from Transitous when iRail is down) says what is missing, with the credit Transitous asks for.
+  const note = meta.note ? `<p class="source">${esc(meta.note)} <a href="https://transitous.org/sources/" target="_blank" rel="noopener noreferrer">Transitous sources</a></p>` : "";
+  return `<p class="source">Data: ${esc(sourceName(meta.source))} · ${hhmm(meta.fetched_at)}${stale}</p>${note}`;
 }
 
 /** Shown time is the real (expected) time when known, else the timetable time. */
@@ -770,7 +772,7 @@ async function searchTrip({ quiet = false } = {}) {
       for (const r of userData.routes.filter((x) => sameRoute(x, mode, form.from, form.to))) learnRoute(r, usual);
     }
     const disruptionsById = new Map((data.route_disruptions?.items ?? []).map((d) => [d.id, d]));
-    const credit = data.meta?.source === "transitous" ? transitousCredit() : "";
+    const credit = data.meta?.source === "transitous" && !data.meta.note ? transitousCredit() : "";
     results.innerHTML = saveRouteButton(mode, form.from, form.to) + strikeBanner(data, mode) + summaryBanner(data.journeys) + warnings + data.journeys.map((j, i) => journeyCard(j, disruptionsById, i)).join("") + sourceLine(data.meta) + credit + liveLine;
     renderRouteDisruptions(data.route_disruptions);
     scheduleRefresh(live);
@@ -1133,12 +1135,17 @@ function renderRouteDisruptions(rd) {
     $("#disruptions-title").hidden = true;
     return;
   }
-  const checked = rd.checked?.length ? `<p class="source">Checked: ${esc(rd.checked.join(", "))} + national strikes</p>` : "";
+  const strikes = rd.strikes_checked === false ? "" : " + national strikes";
+  const checked = rd.checked?.length ? `<p class="source">Checked: ${esc(rd.checked.join(", "))}${strikes}</p>` : "";
+  // A lookup that failed is not a clear result: say what couldn't be checked instead of "no disruptions".
+  const missing = [...(rd.unchecked ?? []), ...(rd.strikes_checked === false ? ["national SNCB strikes"] : [])];
+  const unchecked = missing.length ? `<p class="source"><span class="stale">Couldn't check right now:</span> ${esc(missing.join(", "))}</p>` : "";
   if (!rd.items.length) {
-    box.innerHTML = `<div class="notice">No disruptions reported for the stations on this trip.</div>${checked}${sourceLine(rd.meta)}`;
+    const text = missing.length ? "No disruptions found, but some checks failed (data source unavailable)." : "No disruptions reported for the stations on this trip.";
+    box.innerHTML = `<div class="notice">${text}</div>${checked}${unchecked}${sourceLine(rd.meta)}`;
     return;
   }
-  box.innerHTML = `<div class="card">${rd.items.slice(0, 10).map(disruptionHtml).join("")}</div>${checked}${sourceLine(rd.meta)}`;
+  box.innerHTML = `<div class="card">${rd.items.slice(0, 10).map(disruptionHtml).join("")}</div>${checked}${unchecked}${sourceLine(rd.meta)}`;
 }
 
 async function loadDisruptions(stations, extra = []) {
@@ -3863,7 +3870,7 @@ if ("serviceWorker" in navigator) {
 // delete the Home Screen icon and set everything up again.
 
 /** Must match CACHE ("sebway-vNN") in public/sw.js; a unit test checks they're the same. */
-const APP_VERSION = 67;
+const APP_VERSION = 68;
 let updateChecked = 0;
 
 // A new version took over while the app sat in the background (an iPhone keeps a Home Screen app alive
